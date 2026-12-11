@@ -7,7 +7,7 @@ import stat
 import struct
 import time
 from pathlib import Path
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pytest
 
@@ -102,6 +102,60 @@ def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_pa
         pytest.skip("Symlinks not permitted")
     with pytest.raises(PackageScanError, match="external"):
         scan_native_bundle(root)
+
+
+@pytest.mark.parametrize("message", [
+    _bearer_credential().encode(),
+    _local_user_path().encode(),
+    b"/tmp/local/private",
+    b"/dev/shm/private",
+    b"file:///dev/shm/private",
+    b"file://localhost/dev/shm/private",
+    b"file://localhost/%64ev/shm/private",
+    b"FILE:///run/../d%65v/shm/private",
+    b"file:///%64ev/shm/../../public",
+])
+def test_native_bundle_scans_python_runtime_members(tmp_path, message):
+    base = tmp_path / "_internal/base_library.zip"
+    base.parent.mkdir()
+    with ZipFile(base, "w") as archive:
+        archive.writestr("encodings/utf_8.pyc", b"stock example: /dev/null\x00https://python.org/dev/peps/\x00")
+    scan_native_bundle(tmp_path)
+    with ZipFile(base, "a") as archive:
+        archive.writestr("bad.pyc", message)
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("unexpected", ["compressed", "symlink", "trailer"])
+def test_native_bundle_requires_canonical_python_zip(tmp_path, unexpected):
+    base = tmp_path / "_internal/base_library.zip"
+    base.parent.mkdir()
+    with ZipFile(base, "w") as archive:
+        entry = ZipInfo("module.pyc")
+        if unexpected == "compressed":
+            entry.compress_type = ZIP_DEFLATED
+        elif unexpected == "symlink":
+            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(entry, b"nonprivate example")
+    if unexpected == "trailer":
+        with base.open("ab") as stream:
+            stream.write(b"unexpected trailing bytes")
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["../outside.pyc", "media.mp4", "download_history/private.pyc", "module.pyc"])
+def test_native_bundle_rejects_unexpected_python_zip_members_or_metadata(tmp_path, name):
+    base = tmp_path / "Contents/Resources/base_library.zip"
+    base.parent.mkdir(parents=True)
+    with ZipFile(base, "w") as archive:
+        entry = ZipInfo(name)
+        if name == "module.pyc":
+            entry.comment = b"unexpected metadata"
+        archive.writestr(entry, b"nonprivate example")
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
 
 
 def _elf64(payload: bytes) -> bytes:

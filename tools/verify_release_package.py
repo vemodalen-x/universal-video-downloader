@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
+import posixpath
 import re
 import stat
 import struct
 import subprocess
 import sys
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Iterable
-from zipfile import ZipFile
+from urllib.parse import unquote, urlsplit
+from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 
 PACKAGE_PATTERN = re.compile(r"^UniversalVideoDownloader-(v\d+\.\d+\.\d+)-windows-x64\.zip$")
@@ -117,6 +121,8 @@ NATIVE_WORKSPACE_PATH = re.compile(
     r"/(?:mnt|private|projects?|repos?|src|tmp|volumes|workspaces?)/[^\r\n\x00]+|"
     r"[a-z]:[\\/]+(?:dev|projects?|repos?|src|workspaces?)[\\/][^\r\n\x00]+"
 )
+FILE_URI = re.compile(r"""(?i)\bfile:[^\x00-\x20"'<>]+""")
+RUNTIME_DEVICE_PATH = re.compile(r"(?<![\w/])[/]dev[/](?!null(?=\x00|\Z|', etc\.\)))[^\r\n\x00]+")
 PUBLIC_YTDLP_METADATA = "yt_dlp-2026.7.4.dist-info/METADATA"
 PUBLIC_YTDLP_METADATA_SHA256 = "2440052f5fb52e7b1d955ef52aa99120e0c63ebb605f53ef4e1424e4ac4c1daa"
 SCREEN_CAPTURE_NAME = re.compile(r"(?i)(?:^|[/_.-])(?:screen(?:shot|capture)|capture)(?:[/_.-]|$)")
@@ -337,6 +343,63 @@ def _contains_local_path_marker(
     return False
 
 
+def _has_runtime_archive_marker(payload: bytes) -> bool:
+    path_markers = (LOCAL_PATH_MARKER, NATIVE_WORKSPACE_PATH, RUNTIME_DEVICE_PATH)
+    for text in _text_candidates(payload):
+        if SECRET_MARKER.search(text) or any(marker.search(text) for marker in path_markers):
+            return True
+        for match in FILE_URI.finditer(text):
+            try:
+                path = unquote(urlsplit(match[0]).path).replace("\\", "/")
+            except ValueError:
+                continue
+            if any(marker.search(path) for marker in path_markers):
+                return True
+            if path.startswith("/"):
+                path = posixpath.normpath("/" + path.lstrip("/"))
+                if any(marker.search(path) for marker in path_markers):
+                    return True
+    return False
+
+
+def _is_clean_base_library(payload: bytes) -> bool:
+    # PyInstaller writes a simple stored ZIP. A round trip verifies the local
+    # headers and rejects hidden bytes before, between, or after the members.
+    limit = 8 * 1024 * 1024
+    if len(payload) > limit or _has_runtime_archive_marker(payload):
+        return False
+    try:
+        canonical = io.BytesIO()
+        with ZipFile(io.BytesIO(payload)) as archive, ZipFile(canonical, "w") as checked:
+            entries = archive.infolist()
+            if not entries or archive.comment or sum(entry.file_size for entry in entries) > limit:
+                return False
+            names: set[str] = set()
+            for entry in entries:
+                name = entry.filename
+                if (
+                    not re.fullmatch(r"(?:[a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+\.pyc", name)
+                    or name.casefold() in names
+                    or FORBIDDEN_ENTRY.search(name)
+                    or SCREEN_CAPTURE_NAME.search(name)
+                    or entry.extra or entry.comment
+                    or name != entry.orig_filename
+                    or entry.compress_type != ZIP_STORED
+                    or entry.compress_size != entry.file_size
+                    or stat.S_IFMT(entry.external_attr >> 16) not in {0, stat.S_IFREG}
+                    or entry.external_attr & 0x10
+                ):
+                    return False
+                names.add(name.casefold())
+                data = archive.read(entry)
+                if len(data) != entry.file_size or _has_runtime_archive_marker(data):
+                    return False
+                checked.writestr(copy(entry), data)
+        return canonical.getvalue() == payload
+    except (BadZipFile, OSError, RuntimeError):
+        return False
+
+
 def _is_approved_package_image(name: str) -> bool:
     return name in PACKAGE_APPROVED_IMAGES or name.startswith("_internal/_tk_data/images/")
 
@@ -469,6 +532,10 @@ def scan_native_bundle(root: Path, *, allow_applications_link: bool = False) -> 
                 violations.append(name)
         if path.is_file():
             payload = path.read_bytes()
+            if ("/" + name).endswith(("/_internal/base_library.zip", "/Contents/Resources/base_library.zip")):
+                if not _is_clean_base_library(payload):
+                    violations.append(name)
+                continue
             public_vendor_docs = (
                 name.endswith("/" + PUBLIC_YTDLP_METADATA)
                 and hashlib.sha256(payload).hexdigest() == PUBLIC_YTDLP_METADATA_SHA256

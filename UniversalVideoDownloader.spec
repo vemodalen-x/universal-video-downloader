@@ -47,6 +47,9 @@ a.datas = [
     for entry in a.datas
     if not entry[0].replace('\\', '/').lower().endswith('.dist-info/delvewheel')
 ]
+if sys.platform == 'linux':
+    # Use Debian-managed system libraries instead of copying the runner's.
+    a.binaries = [entry for entry in a.binaries if entry[0] not in {'libX11.so.6', 'libexpat.so.1'}]
 pyz = PYZ(a.pure)
 
 exe = EXE(

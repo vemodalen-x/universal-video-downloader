@@ -65,7 +65,7 @@ def package_deb(dist: Path, tag: str, work: Path) -> None:
         f"Package: {SLUG}\nVersion: {tag.removeprefix('v')}\n"
         "Section: video\nPriority: optional\nArchitecture: amd64\n"
         "Maintainer: Universal Video Downloader Contributors\n"
-        "Depends: libc6 (>= 2.35), libx11-6, libxext6, libxrender1, libxft2, libfontconfig1, xdg-utils, fonts-noto-cjk\n"
+        "Depends: libc6 (>= 2.35), libx11-6, libexpat1, libxext6, libxrender1, libxft2, libfontconfig1, xdg-utils, fonts-noto-cjk\n"
         "Description: Desktop downloader for authorized video and research workflows\n",
         encoding="ascii",
     )
