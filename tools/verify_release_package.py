@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import re
 import stat
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -91,6 +92,33 @@ VENDOR_PATH_TEMPLATE = re.compile(
     r"(?i)(?:[a-z]:[\\/]+users[\\/]+|/(?:users|home)/)"
     r"(?:<[^>\r\n]+>|%[a-z0-9_]+%|\$\{[a-z0-9_]+\})"
 )
+# Only public GitHub runner/compiler provenance; never a general "runner home" exemption.
+PUBLIC_NATIVE_BUILD_PATH = re.compile(
+    r"(?<![a-zA-Z0-9_:/\\])/(?:(?:home|Users)/runner/work/_temp/SourceCode|"
+    r"Users/runner/hostedtoolcache/Python/3\.\d+\.\d+/(?:arm64|x64)|"
+    r"(?:home|Users)/runner/work/universal-video-downloader/universal-video-downloader|"
+    # Literal build prefix embedded in the official CPython 3.11.9 macOS installer.
+    r"Users/sysadmin/build/v3\.11\.9)(?:/[\w.+-]+)*/?(?=\x00|\Z)",
+    flags=re.ASCII,
+)
+PUBLIC_OPENSSL_HEADER = "/" "Users/sysadmin/build/v3.11.9/Modules/_ssl/../_ssl.h"
+PUBLIC_CPYTHON_TEMP = re.compile(
+    r"(?<![a-zA-Z0-9_:/\\])[/]tmp[/](?:lto\.o|_py/libraries/usr/local/include/openssl/err\.h)(?=\x00|\Z)"
+)
+CPYTHON_ZIPIMPORT_HELP = (
+    "'/" "tmp/myimport.zip', or '/" "tmp/myimport.zip/mydirectory', if mydirectory is a"
+)
+CPYTHON_NATIVE_ENTRY = re.compile(
+    r"(?:^|/)(?:libpython3\.11\.so\.1\.0|Python\.framework/Versions/3\.11/Python|"
+    r"python3(?:\.|__dot__)11/lib-dynload/[a-zA-Z0-9_]+\.cpython-311-[a-zA-Z0-9_-]+\.so)$"
+)
+NATIVE_WORKSPACE_PATH = re.compile(
+    r"(?i)(?:(?:-[ILFB]|-isystem|-iquote|-idirafter)|(?<![\w/]))"
+    r"/(?:mnt|private|projects?|repos?|src|tmp|volumes|workspaces?)/[^\r\n\x00]+|"
+    r"[a-z]:[\\/]+(?:dev|projects?|repos?|src|workspaces?)[\\/][^\r\n\x00]+"
+)
+PUBLIC_YTDLP_METADATA = "yt_dlp-2026.7.4.dist-info/METADATA"
+PUBLIC_YTDLP_METADATA_SHA256 = "2440052f5fb52e7b1d955ef52aa99120e0c63ebb605f53ef4e1424e4ac4c1daa"
 SCREEN_CAPTURE_NAME = re.compile(r"(?i)(?:^|[/_.-])(?:screen(?:shot|capture)|capture)(?:[/_.-]|$)")
 IMAGE_SUFFIXES = frozenset(
     {".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".jxl", ".png", ".svg", ".tif", ".tiff", ".webp"}
@@ -212,20 +240,98 @@ def _contains_secret_marker(payload: bytes) -> bool:
     return any(SECRET_MARKER.search(text) for text in _text_candidates(payload))
 
 
+def _is_macho(payload: bytes) -> bool:
+    byte_order = {b"\xcf\xfa\xed\xfe": "<", b"\xfe\xed\xfa\xcf": ">"}.get(payload[:4])
+    if not byte_order or len(payload) < 32:
+        return False
+    cpu, _, file_type, count, length = struct.unpack_from(byte_order + "5I", payload, 4)
+    if cpu not in {0x01000007, 0x0100000C} or file_type not in {2, 6, 8}:
+        return False
+    end = 32 + length
+    if not count or not 0 < length <= len(payload) - 32 or count > length // 8:
+        return False
+    cursor = 32
+    segment = False
+    for _ in range(count):
+        if cursor + 8 > end:
+            return False
+        command, size = struct.unpack_from(byte_order + "2I", payload, cursor)
+        if size < 8 or size % 8 or cursor + size > end:
+            return False
+        if command == 0x19:
+            if size < 72:
+                return False
+            offset, file_size = struct.unpack_from(byte_order + "2Q", payload, cursor + 40)
+            section_count = struct.unpack_from(byte_order + "I", payload, cursor + 64)[0]
+            if size != 72 + section_count * 80 or offset + file_size > len(payload):
+                return False
+            segment |= file_size > 0
+        cursor += size
+    return segment and cursor == end
+
+
+def _is_native_executable(payload: bytes) -> bool:
+    """Recognize the 64-bit native executable, library and bundle layouts we ship."""
+    if payload.startswith(b"\x7fELF\x02\x01\x01") and len(payload) >= 64:
+        kind, machine, version, _, offset = struct.unpack_from("<HHIQQ", payload, 16)
+        header, entry, count = struct.unpack_from("<HHH", payload, 52)
+        if not (
+            kind in {2, 3} and machine == 62 and version == 1 and header == 64
+            and entry == 56 and count > 0 and 64 <= offset <= len(payload) - entry * count
+        ):
+            return False
+        for index in range(count):
+            segment_type, _, start, _, _, file_size, memory_size = struct.unpack_from(
+                "<II5Q", payload, offset + index * entry
+            )
+            if segment_type == 1 and 0 < file_size <= memory_size and start + file_size <= len(payload):
+                return True
+        return False
+    if payload[:4] in {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"} and len(payload) >= 8:
+        wide = payload[3] == 0xBF
+        count = struct.unpack_from(">I", payload, 4)[0]
+        size = 32 if wide else 20
+        table_end = 8 + count * size
+        if not 0 < count <= 16 or table_end > len(payload):
+            return False
+        for index in range(count):
+            offset, length = struct.unpack_from(">QQ" if wide else ">II", payload, 16 + index * size)
+            if offset < table_end or length < 32 or offset + length > len(payload):
+                return False
+            if not _is_macho(payload[offset:offset + length]):
+                return False
+        return True
+    return _is_macho(payload)
+
+
 def _contains_local_path_marker(
     payload: bytes,
     *,
     scan_all_text_paths: bool = False,
     scan_workspace_paths: bool = True,
     allow_path_templates: bool = False,
+    native_binary_provenance: bool = False,
+    cpython_runtime: bool = False,
 ) -> bool:
     markers = [LOCAL_PATH_MARKER]
     if scan_all_text_paths:
         markers.append(ABSOLUTE_TEXT_PATH_MARKER)
     elif scan_workspace_paths:
-        markers.append(WORKSPACE_PATH_MARKER)
+        markers.append(NATIVE_WORKSPACE_PATH if native_binary_provenance else WORKSPACE_PATH_MARKER)
     for text in _text_candidates(payload):
         candidate = VENDOR_PATH_TEMPLATE.sub("/vendor-placeholder", text) if allow_path_templates else text
+        if native_binary_provenance:
+            candidate = PUBLIC_NATIVE_BUILD_PATH.sub(
+                lambda match: (
+                    match[0]
+                    if match[0] != PUBLIC_OPENSSL_HEADER and {"..", "."}.intersection(match[0].split("/"))
+                    else "/public-build-provenance"
+                ),
+                candidate,
+            )
+            if cpython_runtime:
+                candidate = PUBLIC_CPYTHON_TEMP.sub("/public-build-provenance", candidate)
+                candidate = candidate.replace(CPYTHON_ZIPIMPORT_HELP, "/public-python-help")
         if any(marker.search(candidate) for marker in markers):
             return True
     return False
@@ -363,9 +469,17 @@ def scan_native_bundle(root: Path, *, allow_applications_link: bool = False) -> 
                 violations.append(name)
         if path.is_file():
             payload = path.read_bytes()
+            public_vendor_docs = (
+                name.endswith("/" + PUBLIC_YTDLP_METADATA)
+                and hashlib.sha256(payload).hexdigest() == PUBLIC_YTDLP_METADATA_SHA256
+            )
+            native_binary = Path(name).suffix.lower() not in TEXT_ENTRY_SUFFIXES and _is_native_executable(payload)
             if _contains_secret_marker(payload) or _contains_local_path_marker(
-                payload, scan_all_text_paths=_should_scan_text(name) and name.count("/") < 3,
-                scan_workspace_paths=False, allow_path_templates=True,
+                payload, scan_all_text_paths=_should_scan_text(name) and not (native_binary or public_vendor_docs),
+                scan_workspace_paths=not public_vendor_docs,
+                allow_path_templates=public_vendor_docs,
+                native_binary_provenance=native_binary,
+                cpython_runtime=bool(CPYTHON_NATIVE_ENTRY.search(name)),
             ):
                 violations.append(name)
     if violations:

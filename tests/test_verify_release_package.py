@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import time
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
@@ -79,10 +80,11 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
     ("settings.txt", _bearer_credential().encode()),
     ("settings.txt", _local_user_path().encode()),
     ("settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
+    ("usr/share/doc/uvd/settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
 ])
 def test_native_bundle_rejects_private_payloads(tmp_path, name, payload):
     file = tmp_path / name
-    file.parent.mkdir(exist_ok=True)
+    file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(payload)
     with pytest.raises(PackageScanError, match="forbidden data"):
         scan_native_bundle(tmp_path)
@@ -100,6 +102,117 @@ def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_pa
         pytest.skip("Symlinks not permitted")
     with pytest.raises(PackageScanError, match="external"):
         scan_native_bundle(root)
+
+
+def _elf64(payload: bytes) -> bytes:
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = struct.pack("<HHIQQQI6H", 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    size = 120 + len(payload)
+    segment = struct.pack("<II6Q", 1, 5, 0, 0, 0, size, size, 4096)
+    return ident + header + segment + payload
+
+
+def _macho64(payload: bytes) -> bytes:
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 72, 0, 0)
+    size = 104 + len(payload)
+    segment = struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", 0, size, 0, size, 5, 5, 0, 0)
+    return header + segment + payload
+
+
+@pytest.mark.parametrize("name, builder", [
+    ("fixture.so", _elf64),
+    ("Contents/MacOS/UniversalVideoDownloader", _macho64),
+    ("Contents/Frameworks/Python.framework/Versions/3.11/Python", _macho64),
+])
+def test_native_bundle_accepts_public_compiler_provenance_only_in_native_binaries(tmp_path, name, builder):
+    binary = tmp_path / name
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    path = b"/home/runner/work/_temp/SourceCode/Modules/example.c"
+    binary.write_bytes(builder(path + b"\x00"))
+    scan_native_bundle(tmp_path)
+    (tmp_path / "guide.md").write_bytes(path)
+    with pytest.raises(PackageScanError, match="guide.md"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("data", [
+    b"/Users/local-person/private/one",
+    b"/home/runner/work/_temp/SourceCode/../../../local-person/private",
+    b"/home/runner/work/_temp/SourceCode//../../../local-person/private",
+    b"/home/runner/work/_temp/SourceCode/name,with-punctuation/../../../private",
+    b"/home/runner/work/_temp/SourceCode/name with spaces/../../../private",
+    b"/home/runner/work/_temp/SourceCodeOther/private",
+    b"C:" + b"/Users/sysadmin/build/v3.11.9/Modules/private",
+    b"/mnt/example-volume/private",
+    b"-I/mnt/example-volume/private",
+    b"-isystem/projects/author/private",
+    b"/Users/sysadmin/build/v3.11.9/Modules/_ssl/../other.h",
+    _bearer_credential().encode(),
+])
+def test_public_provenance_does_not_mask_a_second_sensitive_item(tmp_path, data):
+    binary = tmp_path / "fixture.so"
+    binary.write_bytes(_macho64(
+        b"/Users/runner/hostedtoolcache/Python/3.11.9/arm64/include\x00" + data + b"\x00"
+    ))
+    with pytest.raises(PackageScanError, match="fixture.so"):
+        scan_native_bundle(tmp_path)
+
+
+def test_public_provenance_does_not_apply_to_unloadable_binary_headers(tmp_path):
+    path = b"/home/runner/work/_temp/SourceCode/one\x00"
+    elf = _elf64(path)
+    macho = _macho64(path)
+    for fixture in (
+        b"\xca\xfe\xba\xbe\x00\x00\x00=" + path,
+        b"\xcf\xfa\xed\xfe" + path,
+        b"\x7fELF" + path,
+        elf[:64] + bytes(4) + elf[68:],
+        macho[:80] + bytes(8) + macho[88:],
+    ):
+        (tmp_path / "fixture").write_bytes(fixture)
+        with pytest.raises(PackageScanError, match="fixture"):
+            scan_native_bundle(tmp_path)
+
+
+def test_native_bundle_accepts_exact_upstream_openssl_header_path(tmp_path):
+    path = release_verifier.PUBLIC_OPENSSL_HEADER.encode()
+    (tmp_path / "_ssl.so").write_bytes(_macho64(path + b"\x00"))
+    scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("path", [b"/private/local/one", b"/tmp/local/one", b"/Volumes/local/one"])
+def test_extensionless_launcher_rejects_local_paths(tmp_path, path):
+    exe = tmp_path / "UniversalVideoDownloader"
+    exe.write_bytes(_macho64(path + b"\x00"))
+    with pytest.raises(PackageScanError, match="UniversalVideoDownloader"):
+        scan_native_bundle(tmp_path)
+
+
+def test_only_cpython_runtime_can_contain_known_upstream_temp_strings(tmp_path):
+    module = tmp_path / "python3__dot__11/lib-dynload/_ssl.cpython-311-darwin.so"
+    module.parent.mkdir(parents=True)
+    payload = b"/tmp/lto.o\x00" + release_verifier.CPYTHON_ZIPIMPORT_HELP.encode() + b"\x00"
+    module.write_bytes(_macho64(payload))
+    scan_native_bundle(tmp_path)
+    module.write_bytes(_macho64(payload + b"/tmp/lto.o/../private\x00"))
+    with pytest.raises(PackageScanError, match="_ssl"):
+        scan_native_bundle(tmp_path)
+    module.unlink()
+    (tmp_path / "UniversalVideoDownloader").write_bytes(_macho64(payload))
+    with pytest.raises(PackageScanError, match="UniversalVideoDownloader"):
+        scan_native_bundle(tmp_path)
+
+
+def test_upstream_documentation_exemption_requires_exact_hash(tmp_path, monkeypatch):
+    docs = tmp_path / "_internal" / release_verifier.PUBLIC_YTDLP_METADATA
+    docs.parent.mkdir(parents=True)
+    example = b"Public usage: " + b"C:" + b"/MyVideos"
+    monkeypatch.setattr(release_verifier, "PUBLIC_YTDLP_METADATA_SHA256", hashlib.sha256(example).hexdigest())
+    docs.write_bytes(example)
+    scan_native_bundle(tmp_path)
+    docs.write_bytes(example + b"\nchanged")
+    with pytest.raises(PackageScanError, match="METADATA"):
+        scan_native_bundle(tmp_path)
 
 
 def test_scan_package_rejects_missing_required_entry(tmp_path: Path) -> None:
