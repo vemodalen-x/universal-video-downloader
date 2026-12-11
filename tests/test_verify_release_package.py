@@ -4,9 +4,10 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import time
 from pathlib import Path
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pytest
 
@@ -15,6 +16,7 @@ from tools.verify_release_package import (
     REQUIRED_ENTRIES,
     PackageScanError,
     find_latest_package,
+    scan_native_bundle,
     scan_package,
     scan_source_tree,
 )
@@ -69,6 +71,202 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
     assert result.archive == archive.resolve()
     assert result.entry_count == len(REQUIRED_ENTRIES)
     assert len(result.sha256) == 64
+
+
+@pytest.mark.parametrize("name, payload", [
+    ("share_codes/cache.bin", b"synthetic"),
+    ("user-screenshot.png", b"synthetic"),
+    ("history.json", b"{}"),
+    ("settings.txt", _bearer_credential().encode()),
+    ("settings.txt", _local_user_path().encode()),
+    ("settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
+    ("usr/share/doc/uvd/settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
+])
+def test_native_bundle_rejects_private_payloads(tmp_path, name, payload):
+    file = tmp_path / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(payload)
+    with pytest.raises(PackageScanError, match="forbidden data"):
+        scan_native_bundle(tmp_path)
+
+
+def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_path):
+    root = tmp_path / "bundle"
+    root.mkdir()
+    (root / "app_icon_v2_64.png").write_bytes(b"public icon")
+    (root / "README.md").write_text("Public instructions", encoding="utf-8")
+    scan_native_bundle(root)
+    try:
+        (root / "external").symlink_to(tmp_path)
+    except OSError:
+        pytest.skip("Symlinks not permitted")
+    with pytest.raises(PackageScanError, match="external"):
+        scan_native_bundle(root)
+
+
+@pytest.mark.parametrize("message", [
+    _bearer_credential().encode(),
+    _local_user_path().encode(),
+    b"/tmp/local/private",
+    b"/dev/shm/private",
+    b"file:///dev/shm/private",
+    b"file://localhost/dev/shm/private",
+    b"file://localhost/%64ev/shm/private",
+    b"FILE:///run/../d%65v/shm/private",
+    b"file:///%64ev/shm/../../public",
+])
+def test_native_bundle_scans_python_runtime_members(tmp_path, message):
+    base = tmp_path / "_internal/base_library.zip"
+    base.parent.mkdir()
+    with ZipFile(base, "w") as archive:
+        archive.writestr("encodings/utf_8.pyc", b"stock example: /dev/null\x00https://python.org/dev/peps/\x00")
+    scan_native_bundle(tmp_path)
+    with ZipFile(base, "a") as archive:
+        archive.writestr("bad.pyc", message)
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("unexpected", ["compressed", "symlink", "trailer"])
+def test_native_bundle_requires_canonical_python_zip(tmp_path, unexpected):
+    base = tmp_path / "_internal/base_library.zip"
+    base.parent.mkdir()
+    with ZipFile(base, "w") as archive:
+        entry = ZipInfo("module.pyc")
+        if unexpected == "compressed":
+            entry.compress_type = ZIP_DEFLATED
+        elif unexpected == "symlink":
+            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(entry, b"nonprivate example")
+    if unexpected == "trailer":
+        with base.open("ab") as stream:
+            stream.write(b"unexpected trailing bytes")
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["../outside.pyc", "media.mp4", "download_history/private.pyc", "module.pyc"])
+def test_native_bundle_rejects_unexpected_python_zip_members_or_metadata(tmp_path, name):
+    base = tmp_path / "Contents/Resources/base_library.zip"
+    base.parent.mkdir(parents=True)
+    with ZipFile(base, "w") as archive:
+        entry = ZipInfo(name)
+        if name == "module.pyc":
+            entry.comment = b"unexpected metadata"
+        archive.writestr(entry, b"nonprivate example")
+    with pytest.raises(PackageScanError, match="base_library.zip"):
+        scan_native_bundle(tmp_path)
+
+
+def _elf64(payload: bytes) -> bytes:
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = struct.pack("<HHIQQQI6H", 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    size = 120 + len(payload)
+    segment = struct.pack("<II6Q", 1, 5, 0, 0, 0, size, size, 4096)
+    return ident + header + segment + payload
+
+
+def _macho64(payload: bytes) -> bytes:
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 72, 0, 0)
+    size = 104 + len(payload)
+    segment = struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", 0, size, 0, size, 5, 5, 0, 0)
+    return header + segment + payload
+
+
+@pytest.mark.parametrize("name, builder", [
+    ("fixture.so", _elf64),
+    ("Contents/MacOS/UniversalVideoDownloader", _macho64),
+    ("Contents/Frameworks/Python.framework/Versions/3.11/Python", _macho64),
+])
+def test_native_bundle_accepts_public_compiler_provenance_only_in_native_binaries(tmp_path, name, builder):
+    binary = tmp_path / name
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    path = b"/home/runner/work/_temp/SourceCode/Modules/example.c"
+    binary.write_bytes(builder(path + b"\x00"))
+    scan_native_bundle(tmp_path)
+    (tmp_path / "guide.md").write_bytes(path)
+    with pytest.raises(PackageScanError, match="guide.md"):
+        scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("data", [
+    b"/Users/local-person/private/one",
+    b"/home/runner/work/_temp/SourceCode/../../../local-person/private",
+    b"/home/runner/work/_temp/SourceCode//../../../local-person/private",
+    b"/home/runner/work/_temp/SourceCode/name,with-punctuation/../../../private",
+    b"/home/runner/work/_temp/SourceCode/name with spaces/../../../private",
+    b"/home/runner/work/_temp/SourceCodeOther/private",
+    b"C:" + b"/Users/sysadmin/build/v3.11.9/Modules/private",
+    b"/mnt/example-volume/private",
+    b"-I/mnt/example-volume/private",
+    b"-isystem/projects/author/private",
+    b"/Users/sysadmin/build/v3.11.9/Modules/_ssl/../other.h",
+    _bearer_credential().encode(),
+])
+def test_public_provenance_does_not_mask_a_second_sensitive_item(tmp_path, data):
+    binary = tmp_path / "fixture.so"
+    binary.write_bytes(_macho64(
+        b"/Users/runner/hostedtoolcache/Python/3.11.9/arm64/include\x00" + data + b"\x00"
+    ))
+    with pytest.raises(PackageScanError, match="fixture.so"):
+        scan_native_bundle(tmp_path)
+
+
+def test_public_provenance_does_not_apply_to_unloadable_binary_headers(tmp_path):
+    path = b"/home/runner/work/_temp/SourceCode/one\x00"
+    elf = _elf64(path)
+    macho = _macho64(path)
+    for fixture in (
+        b"\xca\xfe\xba\xbe\x00\x00\x00=" + path,
+        b"\xcf\xfa\xed\xfe" + path,
+        b"\x7fELF" + path,
+        elf[:64] + bytes(4) + elf[68:],
+        macho[:80] + bytes(8) + macho[88:],
+    ):
+        (tmp_path / "fixture").write_bytes(fixture)
+        with pytest.raises(PackageScanError, match="fixture"):
+            scan_native_bundle(tmp_path)
+
+
+def test_native_bundle_accepts_exact_upstream_openssl_header_path(tmp_path):
+    path = release_verifier.PUBLIC_OPENSSL_HEADER.encode()
+    (tmp_path / "_ssl.so").write_bytes(_macho64(path + b"\x00"))
+    scan_native_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("path", [b"/private/local/one", b"/tmp/local/one", b"/Volumes/local/one"])
+def test_extensionless_launcher_rejects_local_paths(tmp_path, path):
+    exe = tmp_path / "UniversalVideoDownloader"
+    exe.write_bytes(_macho64(path + b"\x00"))
+    with pytest.raises(PackageScanError, match="UniversalVideoDownloader"):
+        scan_native_bundle(tmp_path)
+
+
+def test_only_cpython_runtime_can_contain_known_upstream_temp_strings(tmp_path):
+    module = tmp_path / "python3__dot__11/lib-dynload/_ssl.cpython-311-darwin.so"
+    module.parent.mkdir(parents=True)
+    payload = b"/tmp/lto.o\x00" + release_verifier.CPYTHON_ZIPIMPORT_HELP.encode() + b"\x00"
+    module.write_bytes(_macho64(payload))
+    scan_native_bundle(tmp_path)
+    module.write_bytes(_macho64(payload + b"/tmp/lto.o/../private\x00"))
+    with pytest.raises(PackageScanError, match="_ssl"):
+        scan_native_bundle(tmp_path)
+    module.unlink()
+    (tmp_path / "UniversalVideoDownloader").write_bytes(_macho64(payload))
+    with pytest.raises(PackageScanError, match="UniversalVideoDownloader"):
+        scan_native_bundle(tmp_path)
+
+
+def test_upstream_documentation_exemption_requires_exact_hash(tmp_path, monkeypatch):
+    docs = tmp_path / "_internal" / release_verifier.PUBLIC_YTDLP_METADATA
+    docs.parent.mkdir(parents=True)
+    example = b"Public usage: " + b"C:" + b"/MyVideos"
+    monkeypatch.setattr(release_verifier, "PUBLIC_YTDLP_METADATA_SHA256", hashlib.sha256(example).hexdigest())
+    docs.write_bytes(example)
+    scan_native_bundle(tmp_path)
+    docs.write_bytes(example + b"\nchanged")
+    with pytest.raises(PackageScanError, match="METADATA"):
+        scan_native_bundle(tmp_path)
 
 
 def test_scan_package_rejects_missing_required_entry(tmp_path: Path) -> None:
@@ -363,7 +561,7 @@ def test_scan_source_tree_rejects_arbitrary_absolute_paths_in_text(tmp_path: Pat
         scan_source_tree(tmp_path, ["settings.json"])
 
 
-def test_v1_2_0_release_metadata_is_consistent() -> None:
+def test_release_metadata_is_consistent() -> None:
     root = Path(__file__).resolve().parents[1]
     manifest = json.loads((root / "browser_extension" / "manifest.json").read_text(encoding="utf-8"))
     version_info = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
@@ -375,15 +573,15 @@ def test_v1_2_0_release_metadata_is_consistent() -> None:
     app_spec = (root / "UniversalVideoDownloader.spec").read_text(encoding="utf-8")
     release_workflow = (root / ".github" / "workflows" / "release-windows.yml").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.2.0"
-    assert "ProductVersion', u'1.2.0'" in version_info
-    assert "FileVersion', u'1.2.0.0'" in version_info
-    assert "ProductVersion', u'1.2.0'" in bridge_version_info
-    assert "FileVersion', u'1.2.0.0'" in bridge_version_info
+    version = manifest["version"]
+    assert f"ProductVersion', u'{version}'" in version_info
+    assert f"FileVersion', u'{version}.0'" in version_info
+    assert f"ProductVersion', u'{version}'" in bridge_version_info
+    assert f"FileVersion', u'{version}.0'" in bridge_version_info
     assert "UniversalVideoDownloaderBridge.exe" in bridge_version_info
-    assert "`v1.2.0`" in readme
-    assert "## v1.2.0" in changelog
-    assert "# Universal Video Downloader v1.2.0" in release_notes
+    assert f"v{version}" in readme
+    assert f"## v{version}" in changelog
+    assert f"# Universal Video Downloader v{version}" in release_notes
     assert "requirements-release.txt" in build_script
     assert "BaiduPCS-Go-v$connectorVersion-windows-x64.zip" in build_script
     assert "ce72b3155a710b7c4a2b15611c3aebd11a057d7cccf0529e7703bdde04f0aa30" in build_script
@@ -414,12 +612,11 @@ def test_v1_2_0_release_metadata_is_consistent() -> None:
     assert "| mdurl | MIT |" in third_party_notices
     assert "pytest==9.1.1" in release_requirements
     assert "ruff==0.15.22" in release_requirements
-    assert "git rev-parse origin/main" in release_workflow
-    assert "$mainCommit -ne $env:GITHUB_SHA" in release_workflow
-    assert "runs-on: windows-2022" in release_workflow
-    assert release_workflow.count("python -m pip install") == 1
+    assert 'test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"' in release_workflow
+    assert all(runner in release_workflow for runner in ("windows-2022", "ubuntu-22.04", "macos-15", "macos-15-intel"))
+    assert release_workflow.count("python -m pip install --require-hashes") == 2
     assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in release_workflow
     assert "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" in release_workflow
-    assert "needs: build" in release_workflow
+    assert "needs: native-build" in release_workflow
     assert '$fileVersion = "$version.0"' in release_workflow
     assert '$binary.VersionInfo.ProductVersion -ne $version' in release_workflow

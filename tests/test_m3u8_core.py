@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -52,6 +54,189 @@ def _cached_hls_job(tmp_path, keep_cache=True):
     job = DownloadJob(playlist, tmp_path / "video.ts", keep_cache=keep_cache)
     job._prepare()
     return job
+
+
+def test_hls_manifest_does_not_store_signed_segment_or_key_urls(tmp_path):
+    url = "https://example.test/movie.m3u8?token=fixture-list"
+    playlist = parse_playlist(
+        url, '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key?token=fixture-key"\n#EXTINF:1,\n'
+             'segment.ts?token=fixture-segment\n#EXT-X-ENDLIST\n',
+    ).media
+    job = DownloadJob(playlist, tmp_path / "output.ts")
+    job._prepare()
+    raw = job.manifest_path.read_text(encoding="utf-8")
+    manifest = json.loads(raw)
+    assert manifest["version"] == 2
+    assert "fixture-list" not in raw and "fixture-segment" not in raw and "fixture-key" not in raw
+    assert manifest["segments"][0]["key"]["uri_hash"]
+    assert "fixture-key" in playlist.segments[0].key.uri
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("cdn_tier", ["hot", "warm"])
+def test_javrate_recovery_only_adopts_verified_segment_layout(tmp_path, monkeypatch, compatible, cdn_tier):
+    page = "https://www.javrate.com/movie/detail/00000000-0000-0000-0000-000000000001.html"
+    root = "00000000-0000-0000-0000-000000000002/1080p/video.m3u8"
+    old_url = f"https://cloud-warm-4.avking.xyz/20261119/{root}?vid=old"
+    new_url = f"https://cloud-{cdn_tier}-6.avking.xyz/20261120/{root}?vid=new"
+    text = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST\n"
+    output = tmp_path / "movie.ts"
+    old = parse_playlist(old_url, text).media
+    new = parse_playlist(new_url, text if compatible else text.replace("a.ts", "wrong.ts")).media
+    old_key = hashlib.sha256(f"hls|url|{m3u8_core.media_identity_url(old_url)}".encode()).hexdigest()
+    old_job = DownloadJob(old, output, resume_key=old_key)
+    old_job._prepare()
+    old_job._segment_path(old.segments[0]).write_bytes(b"original-")
+    assert m3u8_core.legacy_hls_playlist_url(output, old_key) == m3u8_core.redact_url(old_url)
+
+    requested = []
+    def fetch(url, path, **kwargs):
+        requested.append(url.rsplit("/", 1)[-1])
+        return path.write_bytes(b"new-")
+    monkeypatch.setattr(m3u8_core, "fetch_binary", fetch)
+    if not compatible:
+        with pytest.raises(PlaylistParseError, match="续传缓存"):
+            DownloadJob(new, output, source_page=page, resume_key="stable")
+        assert not requested and not output.exists()
+        assert old_job._segment_path(old.segments[0]).read_bytes() == b"original-"
+        return
+    job = DownloadJob(new, output, concurrency=1, source_page=page, resume_key="stable")
+    job.run()
+    assert requested == ["b.ts"]
+    assert output.read_bytes() == b"original-new-"
+
+
+def test_javrate_official_player_collects_only_declared_vtt(monkeypatch):
+    page = "https://www.javrate.com/movie/detail/demo.html"
+    playlist = "https://cloud-warm-4.avking.xyz/index.m3u8?token=sample"
+    subtitle = "https://subtitle.avking.xyz/example.vtt"
+    player = (
+        f'<link rel="preload" as="fetch" href="{playlist}">'
+        f'<track kind="subtitles" srclang="zh-hant" label="Traditional Chinese" src="{subtitle}">'
+        '<track kind="subtitles" srclang="en" src="https://unrelated.example/track.vtt">'
+    )
+    monkeypatch.setattr(m3u8_core, "fetch_text", lambda *_a, **_kw: player)
+    media, tracks = m3u8_core._javrate_player_media(page, '<iframe src="/player/v2"></iframe>')
+    assert media == playlist
+    assert [(t.language, t.url, t.formats) for t in tracks] == [("zh-hant", subtitle, ("vtt",))]
+
+
+def test_javrate_expired_route_uses_fresh_variant_segments(tmp_path, monkeypatch):
+    page = "https://www.javrate.com/movie/detail/00000000-0000-0000-0000-000000000001.html"
+    path = "00000000-0000-0000-0000-000000000002"
+    old = f"https://cloud-warm-4.avking.xyz/20261119/{path}/1080p/video.m3u8?expires=1"
+    base = f"https://cloud-hot-6.avking.xyz/20261120/{path}"
+    master = base + "/master.m3u8"
+    variant = base + "/1080p/video.m3u8"
+    media = "#EXTM3U\n#EXTINF:1,\none.ts\n#EXT-X-ENDLIST\n"
+    parsed = {
+        master: parse_playlist(master, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n1080p/video.m3u8\n"),
+        variant: parse_playlist(variant, media),
+    }
+    monkeypatch.setattr(m3u8_core, "_javrate_master", lambda *_: master)
+    monkeypatch.setattr(m3u8_core, "fetch_text", lambda *_: "")
+    monkeypatch.setattr(m3u8_core, "load_playlist_info", lambda url, headers: parsed[url])
+    requested = []
+    def fetch(url, target, **kwargs):
+        requested.append(url)
+        return target.write_bytes(b"video")
+    monkeypatch.setattr(m3u8_core, "fetch_binary", fetch)
+    output = tmp_path / "video.ts"
+    DownloadJob(parse_playlist(old, media).media, output, concurrency=1, source_page=page, retries=1).run()
+    assert requested == [base + "/1080p/one.ts"]
+    assert output.read_bytes() == b"video"
+
+
+def test_hls_progress_resumes_cached_counts_without_rescanning_segments(tmp_path):
+    class PointLookupsOnly(dict):
+        def values(self):
+            raise AssertionError("a progress update must not scan the playlist")
+
+        items = __iter__ = values
+
+    job = _cached_hls_job(tmp_path)
+    cached, pending = job.playlist.segments
+    job._segment_path(cached).write_bytes(b"cached")
+    job._prepare()
+    job.status = PointLookupsOnly(job.status)
+    snapshots = []
+    job.callback = lambda event, payload: snapshots.append(payload) if event == "progress" else None
+    job._emit_progress()
+    for state in ("downloading", "error", "downloading", "done", "done"):
+        job._set_status(pending.index, state)
+    assert [(p["done"], p["failed"], p["downloading"]) for p in snapshots] == [
+        (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 0, 1), (2, 0, 0), (2, 0, 0),
+    ]
+    assert all(p["total"] == 2 and p["bytes_done"] == len(b"cached") for p in snapshots)
+
+
+def test_hls_fully_cached_playlist_does_not_start_workers(monkeypatch, tmp_path):
+    job = _cached_hls_job(tmp_path)
+    for segment in job.playlist.segments:
+        job._segment_path(segment).write_bytes(bytes([segment.index + 1]))
+    monkeypatch.setattr(m3u8_core.threading, "Thread", lambda **kw: pytest.fail("no segment needs a worker"))
+    job.run()
+    assert job.output_path.read_bytes() == b"\x01\x02"
+
+
+def test_parallel_hls_progress_counts_success_and_failure(tmp_path, monkeypatch):
+    job = _cached_hls_job(tmp_path)
+    job.retries = 1
+    both_active = threading.Barrier(2)
+    events = []
+    job.callback = lambda event, payload: events.append((event, payload))
+
+    def fetch(url, path, **kwargs):
+        both_active.wait(timeout=5)
+        if url.endswith("two.ts"):
+            raise OSError("synthetic segment failure")
+        return path.write_bytes(b"one")
+
+    monkeypatch.setattr(m3u8_core, "fetch_binary", fetch)
+    job.run()
+    progress = [p for event, p in events if event == "progress"]
+    assert any(p["downloading"] == 2 for p in progress)
+    assert {"done": 1, "failed": 1, "downloading": 0, "total": 2, "bytes_done": 3} in progress
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["missing"] == 1 and not job.output_path.exists()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_interrupted_decrypted_segment_is_never_adopted_as_complete(monkeypatch, tmp_path, raises):
+    playlist = parse_playlist(
+        "https://example.test/video.m3u8",
+        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"\n#EXTINF:1,\none.ts\n#EXT-X-ENDLIST\n',
+    ).media
+    output = tmp_path / "video.ts"
+    output.write_bytes(b"previous output")
+    events = []
+    job = DownloadJob(playlist, output, retries=1, callback=lambda e, p: events.append(e))
+    final_segment = job._segment_path(playlist.segments[0])
+    plaintext = b"complete decrypted segment"
+    write_bytes = Path.write_bytes
+
+    def short_write(path, data):
+        if data == plaintext:
+            count = write_bytes(path, data[:4])
+            if raises:
+                raise OSError("simulated interrupted write")
+            return count
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(m3u8_core, "fetch_binary", lambda url, path, **kw: path.write_bytes(b"ciphertext"))
+    monkeypatch.setattr(job, "_decrypt_segment", lambda seg, data: plaintext)
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "write_bytes", short_write)
+        job.run()
+    assert events[-1] == "failed"
+    assert not final_segment.exists()
+    assert output.read_bytes() == b"previous output"
+    assert [p.name for p in job.segment_dir.iterdir()] == [final_segment.name + ".part"]
+
+    job.run()
+    assert events[-1] == "completed"
+    assert output.read_bytes() == plaintext
+    assert not job.errors
 
 
 @pytest.mark.parametrize("require_all", [True, False])
@@ -611,10 +796,182 @@ def test_find_direct_video_urls_from_page() -> None:
     assert _looks_like_direct_video_url("https://cdn.example.com/video/trailer.webm")
 
 
+def test_eyny_browser_check_is_not_automated(monkeypatch):
+    calls = []
+    def fetch(url, **kwargs):
+        calls.append(url)
+        return "solvePoW crypto.subtle.digest"
+    monkeypatch.setattr(m3u8_core, "fetch_text", fetch)
+    url = "https://www7.eyny.com/66/watch?v=synthetic"
+    with pytest.raises(HlsError, match="浏览器验证"):
+        m3u8_core._fetch_eyny_page(url)
+    assert calls == [url]
+
+
+def test_eyny_discovery_returns_primary_formats_and_ignores_previews(monkeypatch) -> None:
+    source_url = "https://www7.eyny.com/66/watch?v=synthetic&size=720"
+    page = """
+    <html><head><title>Example title - 伊莉影片區</title></head><body>
+    <video id="mediaplayer"><source src="https://media.example/default.mp4"></video>
+    <script>
+    const resolution = {
+      240: { url: 'https://media.example/main-240.mp4?token=one', codec: 'avc' },
+      480: { url: 'https://media.example/main-480.mp4?token=two', codec: 'av1' }
+    };
+    </script>
+    <img onmouseover="gif(this, 'https://preview.example/related.mp4');">
+    </body></html>
+    """
+    monkeypatch.setattr(m3u8_core, "_fetch_eyny_page", lambda *_args, **_kwargs: (page, {}))
+
+    candidates = discover_candidates(source_url)
+
+    assert [candidate.resolution for candidate in candidates] == ["480p", "240p"]
+    assert [candidate.extractor for candidate in candidates] == ["Eyny", "Eyny"]
+    assert all(candidate.source_type == "direct" for candidate in candidates)
+    assert all(candidate.referer == source_url for candidate in candidates)
+    assert all("preview.example" not in candidate.url for candidate in candidates)
+    assert candidates[0].title == "Example title / 480p AV1"
+
+
+def test_eyny_discovery_reports_login_requirement_without_player(monkeypatch) -> None:
+    page = "<html><body>请先登入会员，才能观看这部影片或高清影片。</body></html>"
+    monkeypatch.setattr(m3u8_core, "_fetch_eyny_page", lambda *_args, **_kwargs: (page, {}))
+
+    with pytest.raises(HlsError, match="登录或会员权限"):
+        discover_candidates("https://eyny.com/66/watch?v=synthetic")
+
+
+@pytest.mark.parametrize("encrypt", [0, 1, 2])
+def test_maccms_player_media_decodes_supported_modes(encrypt: int) -> None:
+    media_url = "https://cdn.example/stream/main.m3u8?token=synthetic&quality=720"
+    encoded_url = media_url
+    if encrypt >= 1:
+        encoded_url = quote(media_url, safe="")
+    if encrypt == 2:
+        encoded_url = base64.b64encode(encoded_url.encode()).decode()
+    payload = {
+        "encrypt": encrypt,
+        "url": encoded_url,
+        "vod_data": {"vod_name": "Example episode"},
+    }
+    page = f"<script>var player_aaaa={json.dumps(payload)};</script>"
+
+    assert m3u8_core._extract_maccms_player_media(page) == (media_url, "Example episode")
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"encrypt": 9, "url": "https://cdn.example/video.m3u8"}, "暂不支持"),
+        ({"encrypt": 0, "url": "javascript:alert(1)"}, "HTTP\\(S\\)"),
+        ({"encrypt": 0, "url": "https://cdn.example/player.php"}, "媒体格式"),
+    ],
+)
+def test_maccms_player_media_rejects_unsupported_payloads(payload: dict, message: str) -> None:
+    page = f"<script>var player_aaaa={json.dumps(payload)};</script>"
+
+    with pytest.raises(HlsError, match=message):
+        m3u8_core._extract_maccms_player_media(page)
+
+
+def test_maccms_discovery_uses_decoded_hls_and_source_referer(monkeypatch) -> None:
+    source_url = "https://video.example/index.php/vod/play/id/42/sid/1/nid/1.html"
+    media_url = "https://cdn.example/stream/main.m3u8"
+    encoded_url = base64.b64encode(quote(media_url, safe="").encode()).decode()
+    payload = {
+        "encrypt": 2,
+        "url": encoded_url,
+        "vod_data": {"vod_name": "Example episode"},
+    }
+    page = f"<script>var player_aaaa={json.dumps(payload)};</script>"
+    playlist = parse_playlist(media_url, "#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n")
+    monkeypatch.setattr(m3u8_core, "_has_specific_ytdlp_extractor", lambda _url: False)
+    monkeypatch.setattr(
+        m3u8_core,
+        "fetch_text_with_fallbacks",
+        lambda *_args, **_kwargs: (page, {"Referer": source_url}),
+    )
+    monkeypatch.setattr(
+        m3u8_core,
+        "load_playlist_info_with_fallbacks",
+        lambda url, _headers: (playlist, {"Referer": source_url}) if url == media_url else None,
+    )
+
+    candidates = discover_candidates(source_url)
+
+    assert len(candidates) == 1
+    assert candidates[0].url == media_url
+    assert candidates[0].referer == source_url
+    assert candidates[0].extractor == "MacCMS"
+    assert candidates[0].title == "Example episode / M3U8"
+
+
+def test_maccms_parser_ignores_unrelated_pages() -> None:
+    assert m3u8_core._extract_maccms_player_media("<html><video></video></html>") is None
+
+
+def test_broken_maccms_marker_does_not_suppress_public_video(monkeypatch):
+    source = "https://example.test/watch"
+    direct = "https://cdn.example.test/movie.mp4"
+    html = f'<script>var player_aaaa = {{}};</script><video src="{direct}"></video>'
+    monkeypatch.setattr(m3u8_core, "_has_specific_ytdlp_extractor", lambda url: False)
+    monkeypatch.setattr(m3u8_core, "fetch_text_with_fallbacks", lambda *args, **kw: (html, {}))
+    candidates = discover_candidates(source)
+    assert [c.url for c in candidates] == [direct]
+
+
+def test_player_issued_parameters_follow_only_scoped_hls_children():
+    parent = "https://cdn.avking.xyz/date/asset/main.m3u8?token=fixture&expires=123&token_path=%2Fasset%2F&other=no"
+    child = m3u8_core._playlist_child(parent, "720/one.ts?lang=en")
+    assert child.startswith("https://cdn.avking.xyz/date/asset/720/one.ts?lang=en&")
+    assert "token=fixture" in child and "other=no" not in child
+    for uri in ("https://example.org/date/asset/one.ts", "/date/another/one.ts", "/new/asset/one.ts",
+                "/date/asset/%2e%2e/private.ts", "one.ts?token=independent"):
+        assert "token=fixture" not in m3u8_core._playlist_child(parent, uri)
+
+
+def test_only_official_player_frame_can_supply_signed_playlist(monkeypatch):
+    url = "https://www.javrate.com/movie/detail/demo.html"
+    master = "https://cdn.avking.xyz/date/asset/master.m3u8?token=fixture"
+    def fetch(frame, headers):
+        assert frame == "https://www.javrate.com/player/v2?x=1" and headers["Referer"] == url
+        return f'<link as="fetch" rel="preload" href="{master}">'
+    monkeypatch.setattr(m3u8_core, "fetch_text", fetch)
+    assert m3u8_core._javrate_master(url, '<iframe src="https://other.example/player/v2"></iframe>'
+                                     '<iframe src="/player/v2?x=1"></iframe>') == master
+
+
 def test_youtube_url_detection() -> None:
     assert _looks_like_youtube_url("https://www.youtube.com/watch?v=VIDEO_ID")
     assert _looks_like_youtube_url("https://youtu.be/VIDEO_ID")
     assert not _looks_like_youtube_url("https://example.com/watch?v=VIDEO_ID")
+
+
+def test_script_property_and_thumbnail_are_not_downloads():
+    page = """<script>name = element.dataset.moviesetName;</script>
+              <img src="/assets/clip.mp4.jpg"><video src="/film.mov?rev=1"></video>"""
+    assert find_direct_video_urls("https://example.com/watch", page) == ["https://example.com/film.mov?rev=1"]
+
+
+def test_playlist_denial_survives_unsuccessful_generic_fallback(monkeypatch):
+    url = "https://example.com/watch"
+    monkeypatch.setattr(m3u8_core, "_has_specific_ytdlp_extractor", lambda _: False)
+    monkeypatch.setattr(m3u8_core, "fetch_text_with_fallbacks", lambda *a: ('<video src="/film.m3u8"></video>', {}))
+    response = requests.Response()
+    response.status_code = 403
+
+    def denied(*args):
+        raise requests.HTTPError("403 Forbidden", response=response)
+
+    def unsupported(*args):
+        raise HlsError("Unsupported URL")
+
+    monkeypatch.setattr(m3u8_core, "load_playlist_info_with_fallbacks", denied)
+    monkeypatch.setattr(m3u8_core, "_discover_ytdlp_candidates", unsupported)
+    with pytest.raises(requests.HTTPError) as error:
+        discover_candidates(url)
+    assert classify_error(error.value).code == "access_denied"
 
 
 def test_youtube_discovery_uses_ytdlp_metadata(monkeypatch) -> None:
@@ -1222,6 +1579,79 @@ def scripted_media_server():
         thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_hls_vtt_sidecar_does_not_change_video_result(tmp_path, scripted_media_server, valid):
+    url, replies, _ = scripted_media_server
+    output = tmp_path / "video.ts"
+    playlist = parse_playlist(url, f"#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n").media
+    tracks = (m3u8_core.SubtitleTrack("zh-hant", formats=("vtt",), url=url),)
+    vtt = b"WEBVTT\n\n00:00.000 --> 00:01.000\nCaption\n"
+    replies.extend([(200, {}, b"video"), (200, {}, vtt if valid else b"not a subtitle")])
+    events = []
+    job = DownloadJob(playlist, output, concurrency=1, subtitles=tracks, callback=lambda e, p: events.append((e, p)))
+    job.run()
+    assert events[-1][0] == "completed" and output.read_bytes() == b"video"
+    target = output.with_suffix(".zh-hant.vtt")
+    if valid:
+        assert target.read_bytes() == vtt
+    else:
+        assert not target.exists()
+        assert any(event == "log" and p.get("level") == "warning" for event, p in events)
+    assert not list(tmp_path.glob(".*.part"))
+
+
+@pytest.mark.parametrize("first_status", [416, 206])
+def test_hls_rejected_offset_restarts_once(tmp_path, scripted_media_server, first_status):
+    url, replies, connections = scripted_media_server
+    path = tmp_path / "segment.part"
+    path.write_bytes(b"old")
+    replies.extend([(first_status, {"Content-Range": "bytes 0-1/9"}, b"xx"), (200, {}, b"replacement")])
+    assert m3u8_core.fetch_binary(url, path) == len(b"replacement")
+    assert path.read_bytes() == b"replacement"
+    assert len(connections) == 2
+
+
+def test_hls_valid_resume_appends_only_remaining_bytes(tmp_path, scripted_media_server):
+    url, replies, connections = scripted_media_server
+    path = tmp_path / "segment.part"
+    path.write_bytes(b"abc")
+    replies.append((206, {"Content-Range": "bytes 3-5/6"}, b"def"))
+    assert m3u8_core.fetch_binary(url, path) == 6
+    assert path.read_bytes() == b"abcdef"
+    assert len(connections) == 1
+
+
+def test_hls_repeated_416_preserves_offset_and_stops(tmp_path, scripted_media_server):
+    url, replies, connections = scripted_media_server
+    path = tmp_path / "segment.part"
+    path.write_bytes(b"old")
+    replies.extend([(416, {}, b"")] * 3)
+    with pytest.raises(requests.HTTPError, match="416"):
+        m3u8_core.fetch_binary(url, path)
+    assert len(connections) == 2
+    assert path.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("reply", [
+    (200, {"Content-Type": "text/html; charset=utf-8"}, b"<html>expired</html>"),
+    (200, {}, b" <!doctype html><html>expired</html>"),
+    (200, {}, b""),
+    (206, {"Content-Range": "bytes 0-2/2"}, b"abc"),
+    (206, {"Content-Range": "bytes 0-2/3"}, b"abcd"),
+])
+def test_invalid_hls_response_never_publishes_segment(tmp_path, scripted_media_server, reply):
+    url, replies, _ = scripted_media_server
+    replies.append(reply)
+    playlist = parse_playlist(url, f"#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n").media
+    events = []
+    job = DownloadJob(playlist, tmp_path / "video.ts", retries=1, callback=lambda e, p: events.append((e, p)))
+    job.run()
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["message"]
+    assert not job.output_path.exists()
+    assert not job._segment_path(playlist.segments[0]).exists()
+
+
 @pytest.mark.parametrize("status,headers,body", [
     (200, {"Content-Type": "text/html; charset=utf-8"}, b"<html>expired</html>"),
     (200, {"Content-Type": "application/json"}, b'{"error":"expired"}'),
@@ -1424,6 +1854,48 @@ def test_error_classification_is_actionable_and_redacted() -> None:
     assert "token=private" not in redact_sensitive_text(str(error))
 
 
+def test_path_credentials_are_redacted_in_logs_and_persisted_history(tmp_path):
+    source = "https://user:password@cdn.example/token/1790000000/private-value/video.mp4?sig=secret"
+    expected = "https://cdn.example/token/REDACTED/video.mp4"
+    assert m3u8_core.redact_url(source) == expected
+    assert redact_sensitive_text(f"Failed: {source}") == f"Failed: {expected}"
+    store = DownloadHistoryStore(tmp_path / "history.json")
+    store.upsert(DownloadRecord("one", "Video", "direct", source, "cdn.example", "video.mp4", "failed"))
+    assert store.load()[0].source_url == expected
+    assert "private-value" not in store.path.read_text(encoding="utf-8")
+
+
+def test_redacting_tokens_does_not_collapse_distinct_resource_identity():
+    one = VideoCandidate("One", "https://cdn.example/token/resource-a/video.mp4", "https://example.com")
+    two = replace(one, url="https://cdn.example/token/resource-b/video.mp4")
+    assert len(rank_candidates([one, two])) == 2
+    assert m3u8_core.redact_url("https://user:pw@[::1]:8080/video.mp4?token=a") == "https://[::1]:8080/video.mp4"
+
+
+def test_quality_ranking_handles_mixed_dimensions_and_height_labels():
+    base = VideoCandidate("Demo", "https://example.com/video.mp4", "https://example.com")
+    labels = ["480p", "1920x1080", "720p", "640x360", "1080p", "unknown"]
+    candidates = [replace(base, resolution=label) for label in labels]
+    ranked = rank_candidates(candidates)
+    assert [item.resolution for item in ranked] == ["1920x1080", "1080p", "720p", "480p", "640x360", "unknown"]
+    assert m3u8_core.candidate_score(candidates[1]) == m3u8_core.candidate_score(candidates[4])
+
+
+@pytest.mark.parametrize("message", ["Segment 403 is incomplete", "Failed after 500 bytes", "File /404/video.ts is invalid"])
+def test_unrelated_numbers_do_not_become_http_errors(message):
+    assert classify_error(HlsError(message)).code == "unknown"
+
+
+@pytest.mark.parametrize("message,code", [
+    ("HTTP Error 403: Forbidden", "access_denied"),
+    ("503 Server Error: unavailable", "server_error"),
+    ("status code: 429", "rate_limited"),
+    ("HTTP 404", "not_found"),
+])
+def test_explicit_http_errors_remain_actionable(message, code):
+    assert classify_error(HlsError(message)).code == code
+
+
 def test_pikpak_share_url_and_query_access_code_are_recognized() -> None:
     url = PIKPAK_TEST_SHARE_URL + "?s_code=2468"
 
@@ -1495,6 +1967,7 @@ def test_baidupan_download_job_uses_connector_without_shell_and_redacts_code(mon
     assert commands[1][1:4] == ["config", "set", "-savedir"]
     assert commands[2][1:4] == ["transfer", "--download", "--collect"]
     assert commands[2][-2:] == [BAIDUPAN_TEST_SHARE_URL, "a1b2"]
+    assert events.count(("share_access_confirmed", {})) == 1
     assert events[-1] == ("completed", {"output": str(output_dir)})
     assert "a1b2" not in repr(events)
 
@@ -1538,6 +2011,7 @@ def test_baidupan_download_job_rejects_new_incomplete_files(monkeypatch, tmp_pat
     job.run()
 
     assert events[-1][0] == "fatal"
+    assert ("share_access_confirmed", {}) in events[:-1]
     assert "未完成文件" in str(events[-1][1]["message"])
     assert classify_error(events[-1][1]["message"]).code == "baidupan_download_interrupted"
 

@@ -6,10 +6,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from tkinter.scrolledtext import ScrolledText
@@ -17,7 +19,8 @@ import tkinter as tk
 from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
-from browser_companion import BrowserCompanionError, BrowserInbox
+from browser_companion import BrowserCandidate, BrowserCompanionError, BrowserInbox
+from share_code_store import ShareCodeStore
 from m3u8_core import (
     BaiduPanDownloadJob,
     CoalescingEventBuffer,
@@ -26,6 +29,7 @@ from m3u8_core import (
     DownloadJob,
     DownloadPreferences,
     DownloadRecord,
+    EventCallback,
     HlsError,
     UserFacingError,
     VideoCandidate,
@@ -36,6 +40,8 @@ from m3u8_core import (
     discover_candidates,
     ffmpeg_capability,
     find_baidupcs_executable,
+    javrate_stream_identity,
+    legacy_hls_playlist_url,
     load_best_media_playlist,
     make_headers,
     media_identity_url,
@@ -55,12 +61,71 @@ MAX_LOG_LINES = 2000
 BATCH_ITEM_MAX_ATTEMPTS = 3
 BATCH_ITEM_RETRY_BACKOFF_SECONDS = 1.5
 HISTORY_RETRY_STATES = frozenset({"queued", "failed", "stopped", "interrupted"})
+INVALID_SHARE_CODE_ERRORS = frozenset({"pikpak_code_invalid", "baidupan_code_invalid"})
+SHARE_CODE_ERRORS = INVALID_SHARE_CODE_ERRORS | {"pikpak_code_required", "baidupan_code_required"}
+
+
+_BackendJob = BaiduPanDownloadJob | DirectDownloadJob | DownloadJob | YouTubeDownloadJob
+
+
+@dataclass(frozen=True, repr=False)
+class _QueueJobFactory:
+    """Build a fresh backend for each attempt using the settings captured when the queue started."""
+
+    concurrency: int
+    keep_cache: bool
+    preferences: DownloadPreferences
+    referer_override: str
+    share_source_url: str
+    share_access_code: str
+    overwrite_existing: bool
+
+    def create(self, candidate: VideoCandidate, output: Path, callback: EventCallback) -> _BackendJob:
+        if candidate.source_type == "baidupan":
+            return BaiduPanDownloadJob(candidate.source_url, output, access_code=self.share_access_code, callback=callback)
+
+        referer = self.referer_override or candidate.referer or candidate.source_url
+        if candidate.source_type in {"youtube", "ytdlp"}:
+            return YouTubeDownloadJob(
+                candidate.url, output, concurrency=self.concurrency, referer=referer, callback=callback,
+                preferences=self.preferences, overwrite_existing=self.overwrite_existing,
+            )
+
+        headers = make_headers(referer)
+        if candidate.source_type in {"direct", "pikpak"}:
+            refresh = None
+            if candidate.source_type == "pikpak" and candidate.media_id:
+                refresh = partial(self._refresh_pikpak_url, candidate, callback)
+            return DirectDownloadJob(
+                candidate.url, output, headers=headers, callback=callback, url_refresher=refresh,
+                resume_key=candidate.media_id or _candidate_media_key(candidate),
+            )
+
+        languages = self.preferences.subtitle_languages
+        tracks = tuple(
+            track for track in candidate.subtitles
+            if track.url and ("all" in languages or track.language in languages)
+        )
+        return DownloadJob(
+            playlist=load_best_media_playlist(candidate.url, headers=headers), output_path=output,
+            headers=headers, concurrency=self.concurrency, keep_cache=self.keep_cache, callback=callback,
+            resume_key=_candidate_media_key(candidate), source_page=candidate.source_url, subtitles=tracks,
+        )
+
+    def _refresh_pikpak_url(self, candidate: VideoCandidate, callback: EventCallback) -> str:
+        refreshed = refresh_pikpak_candidate(
+            candidate, self.share_source_url or candidate.source_url,
+            access_code=self.share_access_code, callback=callback,
+        )
+        if refreshed.source_type != "pikpak" or refreshed.media_id != candidate.media_id:
+            raise HlsError("媒体类型或文件标识已变化，请重新解析分享后继续下载。")
+        return refreshed.url
 
 
 class UniversalVideoDownloaderApp(tk.Tk):
     """Windows desktop shell for media discovery, download control, and local task history."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, data_dir: Path | None = None) -> None:
         super().__init__()
         self.title(APP_NAME)
         self.geometry("1220x840")
@@ -68,9 +133,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._apply_window_icon()
 
         self.event_buffer = CoalescingEventBuffer()
-        self.browser_inbox = BrowserInbox()
+        self.browser_inbox = (
+            (BrowserInbox() if data_dir is None else BrowserInbox(data_dir / "browser_inbox.bin"))
+            if sys.platform == "win32" else None
+        )
         self.candidates: list[VideoCandidate] = []
-        self.current_job: BaiduPanDownloadJob | DirectDownloadJob | DownloadJob | YouTubeDownloadJob | None = None
+        self.current_job: _BackendJob | None = None
         self.current_candidate: VideoCandidate | None = None
         self.current_record_id = ""
         self.pending_history_retry: DownloadRecord | None = None
@@ -87,6 +155,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.advanced_visible = False
         self._input_url = ""
         self._analysis_url = ""
+        self._analysis_share_code = ""
         self.analyzed_url = ""
         self._selection_ids: tuple[str, ...] = ()
         self._candidate_ids: tuple[str, ...] = ()
@@ -99,7 +168,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._queue_source = ""
         self._queue_requires_code = False
 
-        self.history_store = DownloadHistoryStore(default_history_path())
+        self.history_store = DownloadHistoryStore(default_history_path() if data_dir is None else data_dir / "history.json")
+        self.share_code_store = ShareCodeStore(self.history_store.path.parent / "share_codes")
         self.history_records = self._load_history()
         self.last_history_write = 0.0
         self.current_progress_value = 0.0
@@ -121,6 +191,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.url_var = tk.StringVar()
         self.referer_var = tk.StringVar()
         self.access_code_var = tk.StringVar()
+        self.remember_share_code_var = tk.BooleanVar(value=False)
         self.output_dir_var = tk.StringVar(value=str(default_dir))
         self.file_name_var = tk.StringVar(value="video.mp4")
         self.concurrency_var = tk.StringVar(value="8")
@@ -152,7 +223,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.bind_all("<Control-l>", self._focus_url)
         self.bind_all("<Control-Return>", self._shortcut_analyze)
         self.after(UI_REFRESH_INTERVAL_MS, self._drain_events)
-        self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
+        if self.browser_inbox is not None:
+            self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
 
     def _load_history(self) -> list[DownloadRecord]:
         records = self.history_store.load()
@@ -296,6 +368,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             command=self._start_browser_companion_setup,
         )
         self.companion_button.grid(row=0, column=1, sticky=tk.E, padx=(0, 14))
+        if sys.platform != "win32":
+            self.companion_button.grid_remove()
         self.advanced_button = ttk.Button(title_row, text="高级选项", style="Link.TButton", command=self._toggle_advanced)
         self.advanced_button.grid(row=0, column=2, sticky=tk.E)
 
@@ -347,7 +421,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.access_code_entry = ttk.Entry(self.advanced_frame, textvariable=self.access_code_var, show="*", width=20)
         self.access_code_entry.grid(row=1, column=1, sticky=tk.W, padx=(0, 16), pady=(10, 0))
         self.access_code_entry.bind("<Return>", self._shortcut_analyze)
-        ttk.Label(self.advanced_frame, text="仅本次有效", style="Muted.TLabel").grid(
+        self.remember_share_code_check = ttk.Checkbutton(
+            self.advanced_frame, text="记住提取码", variable=self.remember_share_code_var,
+        )
+        self.remember_share_code_check.grid(
             row=1, column=2, columnspan=2, sticky=tk.W, pady=(10, 0)
         )
         self.baidupan_button = ttk.Button(
@@ -356,6 +433,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             command=self._start_baidupan_login,
         )
         self.baidupan_button.grid(row=1, column=4, sticky=tk.E, pady=(10, 0))
+        if sys.platform != "win32":
+            self.baidupan_button.grid_remove()
         self.advanced_done_button = ttk.Button(self.advanced_frame, text="完成", command=self._toggle_advanced)
         self.advanced_done_button.grid(row=2, column=4, sticky=tk.E, pady=(14, 0))
         self.reduce_motion_check = ttk.Checkbutton(
@@ -363,6 +442,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
             command=self._on_motion_preference_changed,
         )
         self.reduce_motion_check.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(10, 0))
+        self.forget_share_code_button = ttk.Button(
+            self.advanced_frame, text="忘记提取码", command=self._forget_share_code,
+        )
+        self.forget_share_code_button.grid(row=3, column=4, sticky=tk.E, pady=(10, 0))
         self.advanced_error_var = tk.StringVar()
         ttk.Label(self.advanced_frame, textvariable=self.advanced_error_var, style="Muted.TLabel", foreground="#B4232A", wraplength=420).grid(
             row=2, column=0, columnspan=4, sticky=tk.W, pady=(14, 0)
@@ -674,6 +757,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.access_code_var.set("")
             self.referer_var.set("")
         self._input_url = url
+        self._analysis_share_code = ""
+        self._sync_share_code_controls()
         self.advanced_error_var.set("")
         self.pending_history_retry = None
         self.history_retry_record_id = ""
@@ -699,6 +784,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.candidate_tree.configure(selectmode="none" if busy else "extended")
         for control in self._input_controls:
             control.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        self._sync_share_code_controls()
         for control in (self.best_button, self.select_all_button, self.deselect_button):
             control.configure(state=tk.NORMAL if self.candidates and not busy else tk.DISABLED)
         self.analyze_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
@@ -767,12 +853,41 @@ class UniversalVideoDownloaderApp(tk.Tk):
         try:
             path = Path(self.output_dir_var.get()).expanduser()
             path.mkdir(parents=True, exist_ok=True)
-            os.startfile(path)
+            _open_folder(path)
         except OSError as exc:
             self._show_error(classify_error(exc))
 
-    def _start_analyze(self) -> None:
-        """Validate input and retain query-based share codes only for the active queue. @codex-comment"""
+    def _resolve_share_code(self, url: str) -> str:
+        code = self.access_code_var.get().strip() or _share_access_code_from_url(url)
+        if not code:
+            code = self.share_code_store.read(url)
+        if code:
+            self.access_code_var.set(code)
+        return code
+
+    def _sync_share_code_controls(self) -> None:
+        enabled = not (self.is_downloading or self.is_analyzing) and self.share_code_store.supports(self.url_var.get())
+        state = tk.NORMAL if enabled else tk.DISABLED
+        self.remember_share_code_check.configure(state=state)
+        self.forget_share_code_button.configure(state=state)
+
+    def _forget_share_code(self) -> None:
+        if self.is_analyzing or self.is_downloading:
+            return
+        if self.share_code_store.forget(self.url_var.get()):
+            self.remember_share_code_var.set(False)
+            self.access_code_var.set("")
+            self.advanced_error_var.set("已忘记此分享的本机提取码")
+        else:
+            self.advanced_error_var.set("无法移除已保存的提取码")
+
+    def _remember_share_code(self, url: str, code: str) -> None:
+        if code and self.remember_share_code_var.get() and self.share_code_store.supports(url):
+            if not self.share_code_store.remember(url, code):
+                self._log("Windows 未能保存提取码；不影响本次任务。", "warning")
+
+    def _start_analyze(self, *, browser_media: BrowserCandidate | None = None) -> None:
+        """Validate input and snapshot the share credential used by this analysis. @codex-comment"""
 
         if self.is_analyzing or self.is_downloading:
             return
@@ -787,11 +902,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.url_entry.focus_set()
             return
 
-        access_code = self.access_code_var.get().strip()
-        if not access_code:
-            access_code = _share_access_code_from_url(url)
-            if access_code:
-                self.access_code_var.set(access_code)
+        access_code = "" if browser_media else self._resolve_share_code(url)
+        self._analysis_share_code = access_code
 
         self._hide_notice()
         self._analysis_url = url
@@ -808,11 +920,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._log("开始解析媒体：" + redact_url(url))
         threading.Thread(
             target=self._analyze_worker,
-            args=(url, self.referer_var.get().strip(), access_code),
+            args=(browser_media.url if browser_media else url, self.referer_var.get().strip(), access_code, browser_media),
             daemon=True,
         ).start()
 
-    def _analyze_worker(self, url: str, referer: str, access_code: str) -> None:
+    def _analyze_worker(self, url: str, referer: str, access_code: str, browser_media: BrowserCandidate | None = None) -> None:
         try:
             candidates = discover_candidates(
                 url,
@@ -820,6 +932,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 callback=self._core_callback,
                 access_code=access_code,
             )
+            if browser_media:
+                candidates = [
+                    replace(item, source_url=browser_media.source_page)
+                    if item.source_type in {"direct", "hls"} else item
+                    for item in candidates
+                ]
             self.event_buffer.put("analysis_done", {"candidates": candidates})
         except Exception as exc:
             self.event_buffer.put("analysis_error", {"error": exc})
@@ -872,6 +990,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("info", "没有需要下载的项目", f"已跳过 {total_skipped} 个重复或已存在的视频。")
             self._log(f"重复检测已跳过 {total_skipped} 个条目")
             return
+        share_source_url = self.url_var.get().strip()
+        share_access_code = self._resolve_share_code(share_source_url)
         try:
             self._persist_queue(queue)
         except OSError as exc:
@@ -887,8 +1007,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
         keep_cache = self.keep_cache_var.get()
         preferences = self._download_preferences()
         referer_override = self.referer_var.get().strip()
-        share_source_url = self.url_var.get().strip()
-        share_access_code = self.access_code_var.get().strip()
 
         self.current_candidate = None
         self.current_record_id = ""
@@ -954,10 +1072,20 @@ class UniversalVideoDownloaderApp(tk.Tk):
                                           text=f"重试未完成 ({len(entries)})" if entries else "重试未完成")
 
     def _retry_unfinished_queue(self) -> None:
-        if self.is_downloading or self.is_analyzing or not self._unfinished_queue_entries():
+        if self.is_downloading or self.is_analyzing:
             return
-        if self._queue_requires_code and not self.access_code_var.get().strip():
-            self._show_notice("warning", "需要提取码", "提取码已清除，重新输入后点击重试未完成。")
+        entries = self._unfinished_queue_entries()
+        if not entries:
+            return
+        if len(entries) == 1:
+            candidate, _, record_id = entries[0]
+            if javrate_stream_identity(candidate.source_url, candidate.url):
+                record = next((item for item in self.history_records if item.record_id == record_id), None)
+                if record is not None:
+                    self._resume_history_record(record)
+                    return
+        if self._queue_requires_code and not self._resolve_share_code(self.url_var.get().strip()):
+            self._show_notice("warning", "需要提取码", "未找到可用的提取码，请重新输入后点击重试未完成。")
             self._set_advanced_visible(True)
             self.access_code_entry.focus_set()
             return
@@ -993,8 +1121,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
     ) -> None:
         """Run selected media serially, retrying retryable items before advancing. @codex-comment"""
 
-        share_source_url = share_source_url or pikpak_source_url
-        share_access_code = share_access_code or pikpak_access_code
+        factory = _QueueJobFactory(
+            concurrency=concurrency, keep_cache=keep_cache, preferences=preferences,
+            referer_override=referer_override, share_source_url=share_source_url or pikpak_source_url,
+            share_access_code=share_access_code or pikpak_access_code,
+            overwrite_existing=overwrite_existing,
+        )
+        total = len(queue)
         completed = 0
         failed = 0
         stopped = False
@@ -1002,147 +1135,81 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if self.queue_stop_event.is_set():
                 stopped = True
                 break
-            self.event_buffer.put(
-                "queue_item_started",
-                {"candidate": candidate, "output": str(output_path), "index": index, "total": len(queue)},
-            )
-            terminal: dict[str, object] = {}
-
-            def queue_callback(event: str, payload: dict) -> None:
-                if event in {"completed", "failed", "fatal", "stopped"}:
-                    terminal.update({"event": event, "payload": payload})
-                else:
-                    self._core_callback(event, payload)
-
-            referer = referer_override or candidate.referer or candidate.source_url
-            headers = make_headers(referer)
-            for item_attempt in range(1, BATCH_ITEM_MAX_ATTEMPTS + 1):
-                terminal.clear()
-                try:
-                    if candidate.source_type == "baidupan":
-                        job = BaiduPanDownloadJob(
-                            candidate.source_url,
-                            output_path,
-                            access_code=share_access_code,
-                            callback=queue_callback,
-                        )
-                    elif candidate.source_type in {"youtube", "ytdlp"}:
-                        job = YouTubeDownloadJob(
-                            candidate.url,
-                            output_path,
-                            concurrency=concurrency,
-                            referer=referer,
-                            callback=queue_callback,
-                            preferences=preferences,
-                            overwrite_existing=overwrite_existing,
-                        )
-                    elif candidate.source_type in {"direct", "pikpak"}:
-                        url_refresher = None
-                        if candidate.source_type == "pikpak" and candidate.media_id:
-
-                            def refresh_url(current_candidate: VideoCandidate = candidate) -> str:
-                                """Refresh one temporary PikPak URL using process-memory-only credentials. @codex-comment"""
-
-                                refreshed = refresh_pikpak_candidate(
-                                    current_candidate,
-                                    share_source_url or current_candidate.source_url,
-                                    access_code=share_access_code,
-                                    callback=queue_callback,
-                                )
-                                if refreshed.source_type != "pikpak" or refreshed.media_id != current_candidate.media_id:
-                                    raise HlsError("媒体类型或文件标识已变化，请重新解析分享后继续下载。")
-                                return refreshed.url
-
-                            url_refresher = refresh_url
-                        job = DirectDownloadJob(
-                            candidate.url,
-                            output_path,
-                            headers=headers,
-                            callback=queue_callback,
-                            url_refresher=url_refresher,
-                            resume_key=candidate.media_id or _candidate_media_key(candidate),
-                        )
-                    else:
-                        playlist = load_best_media_playlist(candidate.url, headers=headers)
-                        job = DownloadJob(
-                            playlist=playlist,
-                            output_path=output_path,
-                            headers=headers,
-                            concurrency=concurrency,
-                            keep_cache=keep_cache,
-                            callback=queue_callback,
-                            resume_key=_candidate_media_key(candidate),
-                        )
-                    self.current_job = job
-                    if self.queue_stop_event.is_set():
-                        job.stop()
-                        terminal.update({"event": "stopped", "payload": {}})
-                        break
-                    self.event_buffer.put("job_ready", {"job": job})
-                    job.run()
-                except Exception as exc:
-                    terminal.update({"event": "fatal", "payload": {"error": exc}})
-
-                terminal_event = str(terminal.get("event") or "fatal")
-                terminal_payload = terminal.get("payload") if isinstance(terminal.get("payload"), dict) else {}
-                if terminal_event in {"completed", "stopped"}:
+            position = {"index": index, "total": total}
+            self.event_buffer.put("queue_item_started", {**position, "candidate": candidate, "output": str(output_path)})
+            for attempt in range(1, BATCH_ITEM_MAX_ATTEMPTS + 1):
+                state, detail = self._run_download_attempt(factory, candidate, output_path)
+                if state != "failed":
                     break
-
-                error = terminal_payload.get("error") or terminal_payload.get("message") or "媒体下载未完成"
                 if self.queue_stop_event.is_set():
-                    terminal.update({"event": "stopped", "payload": {}})
+                    state, detail = "stopped", {}
                     break
-                if item_attempt >= BATCH_ITEM_MAX_ATTEMPTS or not classify_error(error).retryable:
+                if attempt == BATCH_ITEM_MAX_ATTEMPTS or not classify_error(detail["error"]).retryable:
                     break
-
-                next_attempt = item_attempt + 1
                 self.event_buffer.put(
                     "queue_item_retry",
-                    {
-                        "error": error,
-                        "index": index,
-                        "total": len(queue),
-                        "attempt": next_attempt,
-                        "max_attempts": BATCH_ITEM_MAX_ATTEMPTS,
-                    },
+                    {**position, **detail, "attempt": attempt + 1, "max_attempts": BATCH_ITEM_MAX_ATTEMPTS},
                 )
-                delay = min(5.0, BATCH_ITEM_RETRY_BACKOFF_SECONDS * item_attempt)
+                delay = min(5.0, BATCH_ITEM_RETRY_BACKOFF_SECONDS * attempt)
                 if self.queue_stop_event.wait(delay):
-                    terminal.update({"event": "stopped", "payload": {}})
+                    state, detail = "stopped", {}
                     break
 
-            terminal_event = str(terminal.get("event") or "fatal")
-            terminal_payload = terminal.get("payload") if isinstance(terminal.get("payload"), dict) else {}
-            if terminal_event == "completed":
+            self.event_buffer.put(f"queue_item_{state}", {**position, **detail})
+            if state == "completed":
                 completed += 1
-                output = str(terminal_payload.get("output") or output_path)
-                self.event_buffer.put("queue_item_completed", {"output": output, "index": index, "total": len(queue)})
-            elif terminal_event == "stopped":
+            elif state == "stopped":
                 stopped = True
-                self.event_buffer.put("queue_item_stopped", {"index": index, "total": len(queue)})
                 break
             else:
                 failed += 1
-                error = terminal_payload.get("error") or terminal_payload.get("message") or "媒体下载未完成"
-                self.event_buffer.put("queue_item_failed", {"error": error, "index": index, "total": len(queue)})
 
         self.event_buffer.put(
             "queue_finished",
-            {
-                "completed": completed,
-                "failed": failed,
-                "total": len(queue),
-                "stopped": stopped,
-            },
+            {"completed": completed, "failed": failed, "total": total, "stopped": stopped},
         )
 
+    def _run_download_attempt(
+        self, factory: _QueueJobFactory, candidate: VideoCandidate, output: Path
+    ) -> tuple[str, dict]:
+        """Forward live backend events, returning one normalized terminal outcome to the queue."""
+        if self.queue_stop_event.is_set():
+            return "stopped", {}
+        outcome = ("failed", {"error": "媒体下载未完成"})
+
+        def receive(event: str, payload: dict) -> None:
+            nonlocal outcome
+            if event == "completed":
+                outcome = "completed", {"output": str(payload.get("output") or output)}
+            elif event == "stopped":
+                outcome = "stopped", {}
+            elif event in {"failed", "fatal"}:
+                outcome = "failed", {"error": payload.get("error") or payload.get("message") or "媒体下载未完成"}
+            else:
+                self._core_callback(event, payload)
+
+        try:
+            job = factory.create(candidate, output, receive)
+            self.current_job = job
+            if self.queue_stop_event.is_set():
+                job.stop()
+                return "stopped", {}
+            self.event_buffer.put("job_ready", {"job": job})
+            job.run()
+            return outcome
+        except Exception as exc:
+            return "failed", {"error": exc}
+        finally:
+            self.current_job = None
+
     def _toggle_pause(self) -> None:
-        if not self.current_job:
+        job = self.current_job
+        if not job:
             return
-        if self.current_job.pause_event.is_set():
-            self.current_job.pause()
+        if job.pause_event.is_set():
+            job.pause()
         else:
-            self.current_job.resume()
+            job.resume()
 
     def _stop_download(self) -> None:
         self.queue_stop_event.set()
@@ -1151,8 +1218,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.stop_button.configure(state=tk.DISABLED)
         self.partial_button.configure(state=tk.DISABLED)
         self.status_var.set("正在安全停止")
-        if self.current_job:
-            self.current_job.stop()
+        job = self.current_job
+        if job:
+            job.stop()
 
     def _combine_partial(self) -> None:
         job = self.current_job
@@ -1208,8 +1276,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self.is_analyzing or self.is_downloading:
             return
         words = self.candidate_query_var.get().casefold().split()
-        indices = [i for i, candidate in enumerate(self.candidates)
-                   if all(word in f"{candidate.title} {_candidate_origin_label(candidate)}".casefold() for word in words)]
+        indices = []
+        for i, candidate in enumerate(self.candidates):
+            searchable = " ".join((
+                candidate.title, candidate.resolution, candidate.container,
+                _candidate_format_label(candidate), _candidate_origin_label(candidate),
+            )).casefold()
+            if all(word in searchable for word in words):
+                indices.append(i)
         order = self.candidate_sort_var.get()
         if order != "原始顺序":
             indices.sort(key=lambda i: _natural_title_key(self.candidates[i].title), reverse=order == "标题降序")
@@ -1326,15 +1400,18 @@ class UniversalVideoDownloaderApp(tk.Tk):
             )
 
         self.subtitle_choices = _subtitle_choice_map(candidates)
+        native_vtt = bool(self.subtitle_choices) and all(candidate.source_type == "hls" for candidate in candidates)
+        if native_vtt:
+            self.subtitle_format_var.set("vtt")
         subtitle_values = ["不下载字幕", "全部可用", *self.subtitle_choices] if self.subtitle_choices else ["不下载字幕"]
         self.subtitle_combo.configure(values=subtitle_values)
         if self.subtitle_var.get() not in subtitle_values:
             self.subtitle_var.set("不下载字幕")
-        subtitle_state = tk.NORMAL if self.subtitle_choices else tk.DISABLED
+        subtitle_state = tk.NORMAL if self.subtitle_choices and not native_vtt else tk.DISABLED
         self.auto_subtitle_check.configure(state=subtitle_state)
         self.subtitle_combo.configure(state="readonly" if self.subtitle_choices else tk.DISABLED)
-        self.subtitle_format_combo.configure(state="readonly" if self.subtitle_choices else tk.DISABLED)
-        self.embed_subtitle_check.configure(state=tk.NORMAL if self.subtitle_choices and ffmpeg_capability().available else tk.DISABLED)
+        self.subtitle_format_combo.configure(state="readonly" if self.subtitle_choices and not native_vtt else tk.DISABLED)
+        self.embed_subtitle_check.configure(state=tk.NORMAL if self.subtitle_choices and not native_vtt and ffmpeg_capability().available else tk.DISABLED)
         self.quality_combo.configure(state="readonly" if any(item.source_type in {"youtube", "ytdlp"} for item in candidates) else tk.DISABLED)
 
     def _on_subtitle_selected(self) -> None:
@@ -1410,17 +1487,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._sync_history_actions()
 
     def _poll_browser_inbox(self) -> None:
+        if self.browser_inbox is None:
+            return
         try:
             if not self.is_downloading and not self.is_analyzing:
                 candidate = self.browser_inbox.pop()
                 if candidate:
-                    self.main_notebook.select(self.download_tab)
-                    self.url_var.set(candidate.url)
-                    self.referer_var.set(candidate.source_page)
-                    self.status_var.set("已收到浏览器媒体")
-                    self._log(f"浏览器伴侣已发送 {candidate.kind.upper()} 媒体：{redact_url(candidate.url)}")
-                    self._show_notice("info", "已收到浏览器媒体", "正在使用当前页面作为 Referer 并自动解析媒体。")
-                    self.after(80, self._start_analyze)
+                    self._accept_browser_media(candidate)
         except BrowserCompanionError as exc:
             self._log(f"浏览器伴侣收件箱已重置：{exc}", "warning")
             try:
@@ -1430,7 +1503,17 @@ class UniversalVideoDownloaderApp(tk.Tk):
         finally:
             self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
 
+    def _accept_browser_media(self, candidate: BrowserCandidate) -> None:
+        """Use the captured URL for transport while retaining its page for history."""
+        self.main_notebook.select(self.download_tab)
+        self.url_var.set(candidate.source_page)
+        self.referer_var.set(candidate.source_page)
+        self._log(f"浏览器伴侣已发送 {candidate.kind.upper()} 媒体：{redact_url(candidate.url)}")
+        self._start_analyze(browser_media=candidate)
+
     def _start_browser_companion_setup(self) -> None:
+        if sys.platform != "win32":
+            return
         installer, bridge, extension = _browser_companion_package_paths()
         if not installer.is_file() or not bridge.is_file() or not extension.is_dir():
             self._show_notice("warning", "浏览器组件不完整", "请使用正式便携包中的桌面程序启动此功能。")
@@ -1453,6 +1536,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _start_baidupan_login(self) -> None:
         """Open the isolated connector login console without reading account credentials. @codex-comment"""
 
+        if sys.platform != "win32":
+            return
         connector = find_baidupcs_executable()
         if connector is None:
             self._show_notice("warning", "百度网盘连接器缺失", "请使用包含 BaiduPCS-Go 的完整 Windows 便携包。")
@@ -1543,6 +1628,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if self._discard_stale_analysis():
                 return
             error = classify_error(payload.get("error", "解析失败"))
+            used_code, self._analysis_share_code = self._analysis_share_code, ""
+            if used_code and error.code in INVALID_SHARE_CODE_ERRORS:
+                self.share_code_store.forget(self._analysis_url, only_if=used_code)
             retry_record = self.pending_history_retry
             self.pending_history_retry = None
             self.access_code_var.set("")
@@ -1553,14 +1641,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if retry_record is not None:
                 self.status_var.set("历史任务无法继续")
                 self._log(f"历史任务重新解析失败：{error.detail or error.message}", "warning")
-                if error.code in {"pikpak_code_required", "pikpak_code_invalid", "baidupan_code_required", "baidupan_code_invalid"}:
+                if error.code in SHARE_CODE_ERRORS:
                     self.pending_history_retry = retry_record
                     self._show_notice("warning", "需要重新输入提取码", "输入提取码后按回车，匹配成功后会自动继续下载。")
                 else:
                     self._show_notice("warning", "需要更新原链接", "脱敏来源已失效，请粘贴原视频页面链接后重新解析。")
             else:
                 self._show_error(error)
-            if error.code in {"pikpak_code_required", "pikpak_code_invalid", "baidupan_code_required", "baidupan_code_invalid"}:
+            if error.code in SHARE_CODE_ERRORS:
                 self.advanced_error_var.set(error.message)
                 self._set_advanced_visible(True)
                 self.after_idle(self.access_code_entry.focus_set)
@@ -1580,7 +1668,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.status_var.set("浏览器伴侣注册失败")
             self._show_notice("warning", "浏览器伴侣注册失败", str(payload.get("error", "请检查便携包是否完整。")))
         elif event == "job_ready":
-            if payload["job"] is self.current_job:
+            if payload["job"] is self.current_job and not self.queue_stop_event.is_set():
                 self._set_downloading_state(True)
         elif event == "queue_item_started":
             self._progress_paused = False
@@ -1602,6 +1690,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.status_var.set(f"正在下载 {index}/{total}")
             self.progress_detail_var.set(f"队列 {index}/{total} · 正在准备 {output_path.name}")
             self._log(f"队列 {index}/{total}：{redact_url(candidate.url)}")
+        elif event == "share_access_confirmed":
+            if self.current_candidate is not None and self.current_candidate.source_type == "baidupan":
+                self._remember_share_code(self.current_candidate.source_url, self.access_code_var.get().strip())
         elif event == "queue_item_completed":
             self.queue_completed += 1
             self._set_progress_value(100, animate=False)
@@ -1609,6 +1700,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._history_update(status="completed", progress=100.0, output_path=output, force=True)
             self._log("已完成：" + output.name)
         elif event == "queue_item_retry":
+            if self.queue_stop_event.is_set():
+                return
+            self._progress_paused = False
+            self.pause_button.configure(text="暂停", state=tk.DISABLED)
+            self.partial_button.configure(state=tk.DISABLED)
             self._set_progress_busy(True)
             attempt = int(payload.get("attempt", 2))
             max_attempts = int(payload.get("max_attempts", BATCH_ITEM_MAX_ATTEMPTS))
@@ -1622,6 +1718,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._set_progress_value(self.current_progress_value, animate=False)
             self.queue_failed += 1
             error = classify_error(payload.get("error", "媒体下载未完成"))
+            if error.code in INVALID_SHARE_CODE_ERRORS:
+                used_code = self.access_code_var.get().strip()
+                if used_code:
+                    self.share_code_store.forget(self.url_var.get(), only_if=used_code)
+                self.access_code_var.set("")
             self._history_update(status="failed", error=error, force=True)
             self._log(f"下载失败：{error.message}", "error")
         elif event == "queue_item_stopped":
@@ -1746,6 +1847,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
         if self._discard_stale_analysis():
             return
+        used_code, self._analysis_share_code = self._analysis_share_code, ""
+        if any(
+            candidate.source_type == "pikpak" or candidate.extractor == "PikPak Share"
+            for candidate in candidates
+        ):
+            self._remember_share_code(self._analysis_url, used_code)
         self._set_progress_value(0, animate=False)
         self.progress_detail_var.set("解析完成，等待开始下载")
         self._set_busy_analyzing(False)
@@ -1787,6 +1894,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         else:
             self.best_button.grid()
         self._sync_input_controls()
+        if any(track.url for candidate in candidates for track in candidate.subtitles):
+            self.subtitle_var.set("全部可用")
         if self.pending_history_retry is not None:
             self._continue_history_after_analysis()
             return
@@ -2106,7 +2215,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if not path.is_dir():
                 self.history_detail_var.set("保存目录不存在或磁盘未连接，请确认文件位置后重试。")
                 return
-            os.startfile(path)
+            _open_folder(path)
         except OSError as exc:
             self.history_detail_var.set(classify_error(exc).message)
 
@@ -2127,6 +2236,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("warning", "保存位置不可用", "这条旧记录缺少保存位置，请重新建立下载任务。")
             return
 
+        self._resume_history_record(record)
+
+    def _resume_history_record(self, record: DownloadRecord) -> None:
         self.url_var.set(record.source_url)
         output_dir, file_name = _history_output_settings(record)
         self.output_dir_var.set(str(output_dir))
@@ -2154,7 +2266,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if candidate_index is None:
             self.status_var.set("未找到原任务媒体")
             self._log(f"历史任务未匹配到原媒体：{record.title}", "warning")
-            self._show_notice("warning", "未找到原任务媒体", "解析结果与历史记录不一致，请粘贴最新原链接并手动选择对应视频。")
+            detail = "解析结果与历史记录不一致，请粘贴最新原链接并手动选择对应视频。"
+            if any(javrate_stream_identity(record.source_url, item.url) for item in self.candidates):
+                detail = "已解析到当前媒体，但找不到能与旧任务核对的分片。原缓存未改动；可手动选择画质，使用新文件名重新下载。"
+            self._show_notice("warning", "未找到原任务媒体", detail)
             return
 
         iid = str(candidate_index)
@@ -2215,8 +2330,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self.is_downloading and not messagebox.askyesno("退出下载器", "当前任务仍在下载。退出后可依靠缓存继续，确定退出吗？"):
             return
         self.queue_stop_event.set()
-        if self.current_job:
-            self.current_job.stop()
+        job = self.current_job
+        if job:
+            job.stop()
         self.destroy()
 
     def destroy(self) -> None:
@@ -2226,6 +2342,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.after_cancel(self._filter_after_id)
             self._filter_after_id = None
         super().destroy()
+
+
+def _open_folder(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(path)
+        return
+    command = "open" if sys.platform == "darwin" else "xdg-open"
+    subprocess.Popen([command, str(path.resolve())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _status_color(status: str) -> str:
@@ -2474,6 +2598,19 @@ def _history_retry_candidate_index(record: DownloadRecord, candidates: list[Vide
         exact = [index for index, candidate in enumerate(candidates) if _candidate_media_key(candidate) == record.media_key]
         if len(exact) == 1:
             return exact[0]
+        routes = [
+            (index, javrate_stream_identity(candidate.source_url, candidate.url))
+            for index, candidate in enumerate(candidates)
+            if candidate.source_type == record.source_type == "hls"
+            and _history_source_url(candidate) == record.source_url
+        ]
+        if any(identity for _, identity in routes) and record.output_path:
+            old = legacy_hls_playlist_url(Path(record.output_path).expanduser(), record.media_key)
+            identity = javrate_stream_identity(record.source_url, old)
+            if identity:
+                matches = [index for index, route in routes if route == identity]
+                if len(matches) == 1:
+                    return matches[0]
         return None
 
     title_matches = [
@@ -2491,6 +2628,10 @@ def _candidate_media_key(candidate: VideoCandidate) -> str:
     """Hash a credential-free stable provider ID or media URL for duplicate detection. @codex-comment"""
 
     source_type = candidate.source_type.strip().lower() or "unknown"
+    if source_type == "hls":
+        route = javrate_stream_identity(candidate.source_url, candidate.url)
+        if route:
+            return hashlib.sha256(f"hls|route|{route}".encode("utf-8")).hexdigest()
     if candidate.media_id:
         identity = f"{source_type}|id|{candidate.media_id.strip()}"
     else:
@@ -2626,8 +2767,12 @@ def _open_browser_extensions_page() -> bool:
 
 
 if __name__ == "__main__":
-    try:
+    if sys.argv[1:] == ["--smoke-test"]:
+        with tempfile.TemporaryDirectory(prefix="downloader-smoke-") as directory:
+            app = UniversalVideoDownloaderApp(data_dir=Path(directory))
+            app.withdraw()
+            app.update()
+            app.destroy()
+    else:
         app = UniversalVideoDownloaderApp()
         app.mainloop()
-    except HlsError as exc:
-        messagebox.showerror("错误", str(exc))

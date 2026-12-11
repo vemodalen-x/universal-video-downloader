@@ -1,6 +1,18 @@
-name: Windows release
+name: Desktop release
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-windows.yml"
+      - "packaging/**"
+      - "tools/**"
+      - "m3u8_*.py"
+      - "share_code_store.py"
+      - "requirements*.txt"
+      - "*.spec"
+      - "assets/**"
+      - "browser_extension/manifest.json"
+  workflow_dispatch:
   push:
     tags:
       - "v*.*.*"
@@ -9,137 +21,208 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 45
+  native-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x64
+          - runner: ubuntu-22.04
+            platform: linux-amd64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ github.ref_type == 'tag' && startsWith(matrix.platform, 'macos-') && 'desktop-signing' || 'desktop-preview' }}
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a release tag on reviewed main
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-          architecture: "x64"
-          cache: pip
-          cache-dependency-path: requirements-release.txt
 
-      - name: Install hash-locked release and test dependencies
-        run: >-
+      - name: Install locked Windows build environment
+        if: runner.os == 'Windows'
+        run: |
           python -m pip install --require-hashes --only-binary=:all: -r requirements-release.txt
 
-      - name: Validate tag and public version metadata
-        shell: pwsh
+      - name: Install locked Unix build environment
+        if: runner.os != 'Windows'
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          $versionInfo = Get-Content assets/version_info.txt -Raw -Encoding UTF8
-          $bridgeVersionInfo = Get-Content assets/bridge_version_info.txt -Raw -Encoding UTF8
-          $manifest = Get-Content browser_extension/manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json
-          if ($versionInfo -notmatch "ProductVersion', u'$([regex]::Escape($version))'") {
-            throw "Tag does not match ProductVersion"
-          }
-          if ($manifest.version -ne $version) {
-            throw "Tag does not match browser companion version"
-          }
-          if ($bridgeVersionInfo -notmatch "ProductVersion', u'$([regex]::Escape($version))'") {
-            throw "Tag does not match browser bridge ProductVersion"
-          }
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-release-unix.txt
 
-      - name: Require tag to target the reviewed main commit
-        shell: pwsh
+      - name: Prepare Linux display
+        if: runner.os == 'Linux'
         run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          $mainCommit = (git rev-parse origin/main).Trim()
-          if ($LASTEXITCODE -ne 0 -or $mainCommit -ne $env:GITHUB_SHA) {
-            throw "Release tag must point to the current reviewed main commit"
-          }
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdg-utils fonts-noto-cjk libxft2
 
-      - name: Test and lint
-        run: |
-          python -m pytest -q
-          python -m ruff check m3u8_core.py m3u8_desktop_app.py browser_companion.py browser_native_host.py tools/verify_release_package.py tests
+      - name: Lint release source
+        run: python -m ruff check m3u8_core.py m3u8_desktop_app.py share_code_store.py browser_companion.py browser_native_host.py tools/verify_release_package.py tools/package_desktop.py tests
 
-      - name: Build, package, and privacy-scan
+      - name: Test on Windows or macOS
+        if: runner.os != 'Linux'
+        run: python -m pytest tests -q
+
+      - name: Test on Linux with Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m pytest tests -q
+
+      - name: Build Windows portable release and setup
+        if: runner.os == 'Windows'
         shell: powershell
-        run: .\build.ps1
-
-      - name: Smoke-test packaged desktop executable
-        shell: pwsh
         run: |
-          $executable = Resolve-Path dist/UniversalVideoDownloader/UniversalVideoDownloader.exe
-          $version = "${{ github.ref_name }}".TrimStart("v")
+          $ErrorActionPreference = 'Stop'
+          $metadata = Get-Content -LiteralPath assets/version_info.txt -Raw
+          $version = [regex]::Match($metadata, "ProductVersion', u'(\d+\.\d+\.\d+)'").Groups[1].Value
+          if (-not $version -or ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version")) { throw 'Version mismatch' }
+          if ((Get-Content browser_extension/manifest.json -Raw | ConvertFrom-Json).version -ne $version) { throw 'Extension version mismatch' }
+          .\build.ps1 -SkipDependencyInstall
           $fileVersion = "$version.0"
-          $process = Start-Process -FilePath $executable -PassThru -WindowStyle Hidden
-          try {
-            Start-Sleep -Seconds 5
-            if ($process.HasExited) {
-              throw "Packaged desktop application exited during smoke test: $($process.ExitCode)"
-            }
-          }
-          finally {
-            if (-not $process.HasExited) {
-              Stop-Process -Id $process.Id
-            }
-          }
-          $app = Get-Item $executable
-          $bridge = Get-Item dist/UniversalVideoDownloader/UniversalVideoDownloaderBridge.exe
-          foreach ($binary in @($app, $bridge)) {
+          foreach ($name in @('UniversalVideoDownloader.exe','UniversalVideoDownloaderBridge.exe')) {
+            $binary = Get-Item (Join-Path dist/UniversalVideoDownloader $name)
             if ($binary.VersionInfo.FileVersion -ne $fileVersion -or $binary.VersionInfo.ProductVersion -ne $version) {
-              throw "Packaged version metadata is invalid: $($binary.Name)"
+              throw "Packaged Windows metadata mismatch: $name"
             }
           }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          & $compiler "/DVersion=$version" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
+          $extracted = Join-Path $env:RUNNER_TEMP 'uvd-portable'
+          Expand-Archive -LiteralPath "dist/UniversalVideoDownloader-v$version-windows-x64.zip" -DestinationPath $extracted
+          $portable = Start-Process (Join-Path $extracted 'UniversalVideoDownloader.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -Wait -PassThru
+          if ($portable.ExitCode -ne 0) { throw 'Packaged portable startup failed' }
+          $dest = Join-Path $env:RUNNER_TEMP 'uvd-installed'
+          $setup = Start-Process (Resolve-Path "dist/UniversalVideoDownloader-v$version-windows-x64-setup.exe") -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dest`"") -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw 'Installation smoke failed' }
+          $packageRoot = (Resolve-Path $extracted).Path
+          $expected = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Force)
+          foreach ($file in $expected) {
+            $relative = $file.FullName.Substring($packageRoot.Length + 1)
+            $installed = Join-Path $dest $relative
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+              throw 'Installed payload differs from the privacy-scanned portable payload'
+            }
+          }
+          $actual = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Force | Where-Object {
+            $_.FullName.Substring($dest.Length + 1) -notin @('unins000.exe','unins000.dat')
+          })
+          if ($actual.Count -ne $expected.Count) { throw 'Installer extracted an unexpected file' }
+          $app = Start-Process (Join-Path $dest 'UniversalVideoDownloader.exe') -ArgumentList '--smoke-test' -WindowStyle Hidden -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw 'Installed startup failed' }
+          $uninstaller = Start-Process (Join-Path $dest 'unins000.exe') -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -WindowStyle Hidden -Wait -PassThru
+          if ($uninstaller.ExitCode -ne 0) { throw 'Uninstallation smoke failed' }
 
-      - name: Stage verified release artifacts
+      - name: Build and install Debian package
+        if: runner.os == 'Linux'
+        run: |
+          python tools/package_desktop.py
+          sudo apt-get install -y ./dist/*-linux-amd64.deb
+          xvfb-run -a universal-video-downloader --smoke-test
+          sudo dpkg --remove universal-video-downloader
+
+      - name: Build and test unsigned macOS preview
+        if: runner.os == 'macOS' && github.ref_type != 'tag'
+        run: python tools/package_desktop.py
+
+      - name: Sign, notarize, and test macOS release
+        if: runner.os == 'macOS' && github.ref_type == 'tag'
+        env:
+          UVD_MAC_SIGN_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.MACOS_APPLE_ID }}
+          APPLE_TEAM: ${{ secrets.MACOS_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.MACOS_APP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${UVD_MAC_SIGN_IDENTITY:?Developer ID signing identity is required}"
+          : "${CERTIFICATE:?Developer ID certificate is required}"
+          : "${CERTIFICATE_PASSWORD:?Certificate password is required}"
+          : "${APPLE_ID:?Apple ID is required}"
+          : "${APPLE_TEAM:?Apple developer team is required}"
+          : "${APPLE_PASSWORD:?Notarization credential is required}"
+          umask 077
+          keychain="$RUNNER_TEMP/uvd-signing.keychain-db"
+          cert="$RUNNER_TEMP/uvd-certificate.p12"
+          pass="$(openssl rand -hex 32)"
+          trap 'security delete-keychain "$keychain"; rm -f -- "$cert"' EXIT
+          printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$cert" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          xcrun notarytool store-credentials uvd-notary --keychain "$keychain" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM" --password "$APPLE_PASSWORD"
+          export UVD_MAC_KEYCHAIN="$keychain"
+          unset CERTIFICATE CERTIFICATE_PASSWORD APPLE_ID APPLE_TEAM APPLE_PASSWORD
+          python tools/package_desktop.py
+
+      - name: Stage verified assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: universal-video-downloader-release
+          name: desktop-${{ matrix.platform }}
           path: |
-            dist/UniversalVideoDownloader-${{ github.ref_name }}-windows-x64.zip
-            dist/SHA256SUMS-${{ github.ref_name }}.txt
+            dist/UniversalVideoDownloader-v*-windows-x64.zip
+            dist/UniversalVideoDownloader-v*-windows-x64-setup.exe
+            dist/UniversalVideoDownloader-v*-linux-amd64.deb
+            dist/UniversalVideoDownloader-v*-macos-*.dmg
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   publish:
-    needs: build
-    runs-on: windows-2022
-    timeout-minutes: 15
+    if: github.ref_type == 'tag'
+    needs: native-build
+    runs-on: ubuntu-24.04
+    environment: desktop-publish
     permissions:
       contents: write
       id-token: write
       attestations: write
-
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          sparse-checkout: RELEASE_NOTES.md
-          sparse-checkout-cone-mode: false
-
-      - name: Download verified release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: universal-video-downloader-release
-          path: dist
-
-      - name: Attest release artifacts
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+          pattern: desktop-*
+          path: release
+          merge-multiple: true
+      - name: Verify exact bundle inventory and hash it
+        working-directory: release
+        run: |
+          set -euo pipefail
+          prefix="UniversalVideoDownloader-$GITHUB_REF_NAME"
+          files=("$prefix-windows-x64.zip" "$prefix-windows-x64-setup.exe" "$prefix-linux-amd64.deb" "$prefix-macos-arm64.dmg" "$prefix-macos-x86_64.dmg")
+          test "$(find . -type f | wc -l)" -eq "${#files[@]}"
+          sha256sum -- "${files[@]}" > "SHA256SUMS-$GITHUB_REF_NAME.txt"
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
-          subject-path: |
-            dist/UniversalVideoDownloader-${{ github.ref_name }}-windows-x64.zip
-            dist/SHA256SUMS-${{ github.ref_name }}.txt
-
-      - name: Publish GitHub Release
-        shell: pwsh
+          subject-path: release/*
+      - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" `
-            --verify-tag `
-            --title "Universal Video Downloader ${{ github.ref_name }}" `
-            --notes-file RELEASE_NOTES.md `
-            "dist/UniversalVideoDownloader-${{ github.ref_name }}-windows-x64.zip#Windows x64 portable ZIP" `
-            "dist/SHA256SUMS-${{ github.ref_name }}.txt#SHA-256 checksum"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Universal Video Downloader $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md release/*

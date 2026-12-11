@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import struct
 import threading
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+import m3u8_core
 import m3u8_desktop_app
 from m3u8_core import CoalescingEventBuffer, DownloadPreferences, DownloadRecord, HlsError, SubtitleTrack, VideoCandidate
 from m3u8_desktop_app import (
@@ -87,6 +89,8 @@ def desktop_ui(_desktop_window, tmp_path):
     app._sync_input_controls()
     app._set_advanced_visible(False)
     app.access_code_var.set("")
+    app.remember_share_code_var.set(True)
+    app.share_code_store = m3u8_desktop_app.ShareCodeStore(tmp_path / "share_codes")
     app.referer_var.set("")
     app.concurrency_var.set("8")
     app.advanced_error_var.set("")
@@ -399,6 +403,22 @@ def test_stop_request_disables_controls_before_worker_ack(desktop_ui):
     assert app.is_downloading
 
 
+def test_retry_wait_disables_attempt_controls_but_allows_stop(desktop_ui):
+    app = desktop_ui
+    _render_demo_candidates(app)
+    app.current_candidate = app.candidates[0]
+    app._set_downloading_state(True)
+    app.pause_button.configure(text="继续", state="normal")
+    app.partial_button.configure(state="normal")
+    payload = {"attempt": 2, "max_attempts": 3}
+    app._handle_event("queue_item_retry", payload)
+    assert app.pause_button.instate(["disabled"]) and app.partial_button.instate(["disabled"])
+    assert app.stop_button.instate(["!disabled"])
+    app._stop_download()
+    app._handle_event("queue_item_retry", payload)
+    assert app.status_var.get() == "正在安全停止"
+
+
 def test_stopped_queue_summary_does_not_show_stale_preparation(desktop_ui):
     app = desktop_ui
     app.progress_detail_var.set("正在准备")
@@ -418,9 +438,18 @@ def test_history_opens_provider_output_directory(desktop_ui, monkeypatch, tmp_pa
     )
     monkeypatch.setattr(app, "_selected_history", lambda: record)
     opened = []
-    monkeypatch.setattr(m3u8_desktop_app.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(m3u8_desktop_app, "_open_folder", opened.append)
     app._open_history_output()
     assert opened == [directory]
+
+
+@pytest.mark.parametrize("platform, command", [("linux", "xdg-open"), ("darwin", "open")])
+def test_non_windows_folder_opener_uses_platform_command(monkeypatch, tmp_path, platform, command):
+    calls = []
+    monkeypatch.setattr(m3u8_desktop_app, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(m3u8_desktop_app.subprocess, "Popen", lambda args, **kwargs: calls.append(args))
+    m3u8_desktop_app._open_folder(tmp_path)
+    assert calls == [[command, str(tmp_path.resolve())]]
 
 
 @pytest.mark.parametrize("output", ["", "missing"])
@@ -433,7 +462,7 @@ def test_history_browse_never_creates_missing_directories(desktop_ui, monkeypatc
     )
     monkeypatch.setattr(app, "_selected_history", lambda: record)
     opened = []
-    monkeypatch.setattr(m3u8_desktop_app.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(m3u8_desktop_app, "_open_folder", opened.append)
     app._open_history_output()
     assert not directory.exists()
     assert opened == ([tmp_path] if output else [])
@@ -728,6 +757,106 @@ def test_share_access_code_is_read_only_from_supported_provider_query() -> None:
     assert _share_access_code_from_url("https://example.com/watch?pwd=should-not-be-used") == ""
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows user DPAPI")
+def test_share_code_recovers_history_after_reopening(desktop_ui, monkeypatch):
+    app = desktop_ui
+    source = "https://mypikpak.com/s/SyntheticShare001"
+    code = "LocalFixtureCode42"
+    candidate = VideoCandidate(
+        "Fixture", "https://example.test/video.mp4", source, source_type="pikpak", media_id="test-item",
+    )
+    calls = []
+    def discover(url, *, referer, callback, access_code):
+        calls.append((url, access_code))
+        return [candidate]
+    monkeypatch.setattr(m3u8_desktop_app, "discover_candidates", discover)
+    monkeypatch.setattr(m3u8_desktop_app.threading, "Thread", lambda target, args, daemon:
+                        SimpleNamespace(start=lambda: target(*args)))
+    app.url_var.set(f"{source}?s_code={code}")
+    app._start_analyze()
+    for event, payload in app.event_buffer.drain():
+        assert code not in repr(payload)
+        app._handle_event(event, payload)
+    output = Path(app.output_dir_var.get()) / "fixture.mp4"
+    record = app._make_history_record(candidate, output, "fixture-record", "failed")
+    app.history_store.upsert(record)
+    assert code not in app.history_store.path.read_text(encoding="utf-8")
+    assert code not in app.log_text.get("1.0", "end")
+
+    app.url_var.set("")
+    app.share_code_store = m3u8_desktop_app.ShareCodeStore(app.share_code_store.root)
+    started = []
+    monkeypatch.setattr(app, "_start_download", lambda: started.append((app.history_retry_record_id, app.access_code_var.get())))
+    app._resume_history_record(record)
+    for event, payload in app.event_buffer.drain():
+        app._handle_event(event, payload)
+    assert calls == [(f"{source}?s_code={code}", code), (source, code)]
+    assert started == [(record.record_id, code)]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows user DPAPI")
+def test_queue_retry_restores_baidu_share_code_and_forgets_rejected_value(desktop_ui, monkeypatch):
+    app = desktop_ui
+    source = "https://pan.baidu.com/s/1SyntheticShare001"
+    code = "t3st"
+    output = Path(app.output_dir_var.get())
+    candidate = VideoCandidate("Fixture", source, source, source_type="baidupan")
+    app.url_var.set(source)
+    app.access_code_var.set(code)
+    app._persist_queue([(candidate, output)])
+    app.current_candidate = candidate
+    assert app.share_code_store.read(source) == ""
+    app._handle_event("share_access_confirmed", {})
+    app.access_code_var.set("")
+    started = []
+    monkeypatch.setattr(app, "_start_download", lambda **kw: started.append((kw, app.access_code_var.get())))
+    app._retry_unfinished_queue()
+    assert started == [({"retry_unfinished": True}, code)]
+
+    app._handle_event("queue_item_failed", {"error": HlsError("百度网盘提取码错误")})
+    assert app.access_code_var.get() == "" and app.share_code_store.read(source) == ""
+    app._retry_unfinished_queue()
+    assert app.advanced_visible and len(started) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows user DPAPI")
+def test_manual_code_and_forget_controls_take_precedence_over_store(desktop_ui):
+    app = desktop_ui
+    source = "https://mypikpak.com/s/SyntheticShare001"
+    app.url_var.set(source)
+    app._remember_share_code(source, "stored")
+    app.access_code_var.set("manual")
+    assert app._resolve_share_code(source) == "manual"
+    app.forget_share_code_button.invoke()
+    assert app.share_code_store.read(source) == ""
+    assert app.access_code_var.get() == ""
+    assert not app.remember_share_code_var.get()
+    app._remember_share_code(source, "just-once")
+    assert app.share_code_store.read(source) == ""
+
+
+def test_browser_handoff_keeps_page_identity_and_uses_captured_media(desktop_ui, monkeypatch):
+    app = desktop_ui
+    page = "https://example.com/watch/42"
+    media = "https://cdn.example.com/720p/video.m3u8?token=temporary"
+    captured = m3u8_desktop_app.BrowserCandidate(media, page, "Example", "hls", 0)
+    app.url_var.set(page)
+    app.access_code_var.set("private")
+    def discover(url, *, referer, access_code, callback):
+        assert (url, referer, access_code) == (media, page, "")
+        return [VideoCandidate("720p", url, url)]
+    monkeypatch.setattr(m3u8_desktop_app, "discover_candidates", discover)
+    monkeypatch.setattr(m3u8_desktop_app.threading, "Thread", lambda target, args, daemon:
+                        SimpleNamespace(start=lambda: target(*args)))
+    app._accept_browser_media(captured)
+    for event, payload in app.event_buffer.drain():
+        app._handle_event(event, payload)
+    assert app.analyzed_url == app.url_var.get() == page
+    assert app.candidates[0].url == media
+    assert _history_source_url(app.candidates[0]) == page
+    assert not app.start_button.instate(["disabled"])
+
+
 def test_batch_output_paths_use_titles_and_reserve_duplicate_names(tmp_path) -> None:
     first = VideoCandidate(
         title="Episode / 网页",
@@ -851,6 +980,43 @@ def test_download_queue_retries_current_item_until_it_succeeds(monkeypatch, tmp_
         "queue_finished",
         {"completed": 2, "failed": 0, "total": 2, "stopped": False},
     )
+
+
+def test_queue_retry_reuses_finished_hls_segments(monkeypatch, tmp_path):
+    page = "https://example.test/watch/item"
+    url = "https://example.test/video.m3u8"
+    playlist = m3u8_core.parse_playlist(url, "#EXTM3U\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n").media
+    fetched = []
+
+    def load(request_url, headers):
+        assert request_url == url and headers["Referer"] == page
+        return playlist
+
+    def fetch(request_url, path, headers, stop_event):
+        name = request_url.rsplit("/", 1)[-1]
+        fetched.append(name)
+        assert headers["Referer"] == page
+        if name == "b.ts" and fetched.count(name) == 1:
+            raise OSError("simulated connection loss")
+        return path.write_bytes(name.encode("ascii"))
+
+    monkeypatch.setattr(m3u8_desktop_app, "load_best_media_playlist", load)
+    monkeypatch.setattr(m3u8_desktop_app, "DownloadJob", lambda **kw: m3u8_core.DownloadJob(**kw, retries=1))
+    monkeypatch.setattr(m3u8_core, "fetch_binary", fetch)
+    monkeypatch.setattr(m3u8_desktop_app, "BATCH_ITEM_RETRY_BACKOFF_SECONDS", 0)
+    app = object.__new__(UniversalVideoDownloaderApp)
+    app.event_buffer = CoalescingEventBuffer()
+    app.queue_stop_event = threading.Event()
+    output = tmp_path / "episode.ts"
+    candidate = VideoCandidate("Episode", url, page)
+    app._download_worker([(candidate, output)], 1, False, DownloadPreferences(), "")
+    events = app.event_buffer.drain()
+    assert [e for e, _ in events if e.startswith("queue_item_")] == [
+        "queue_item_started", "queue_item_retry", "queue_item_completed",
+    ]
+    assert fetched == ["a.ts", "b.ts", "b.ts"]
+    assert output.read_bytes() == b"a.tsb.ts"
+    assert events[-1] == ("queue_finished", {"completed": 1, "failed": 0, "total": 1, "stopped": False})
 
 
 def test_download_queue_does_not_retry_permanent_item_error(monkeypatch, tmp_path) -> None:
@@ -1000,6 +1166,7 @@ def test_download_queue_stop_during_retry_backoff_cancels_remaining_items(monkey
 
     class StopOnWaitEvent(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
+            assert app.current_job is None, "a finished attempt must not remain available for pause or partial export"
             self.set()
             return True
 
@@ -1401,7 +1568,7 @@ def test_open_history_output_uses_existing_parent_without_creating_missing_folde
         _selected_history=lambda: record,
         history_detail_var=SimpleNamespace(set=details.append),
     )
-    monkeypatch.setattr(m3u8_desktop_app.os, "startfile", lambda path: opened.append(Path(path)), raising=False)
+    monkeypatch.setattr(m3u8_desktop_app, "_open_folder", opened.append)
 
     UniversalVideoDownloaderApp._open_history_output(app)
 
@@ -1470,13 +1637,54 @@ def test_history_retry_rejects_conflicting_identity_even_with_same_title():
     assert _history_retry_candidate_index(record, [other]) is None
 
 
+@pytest.mark.parametrize("cdn_tier", ["hot", "warm"])
+def test_history_retry_uses_legacy_manifest_not_title_for_rotating_hls(tmp_path, cdn_tier):
+    page = "https://www.javrate.com/movie/detail/00000000-0000-0000-0000-000000000001.html"
+    stream_id = "00000000-0000-0000-0000-000000000002"
+    old_url = f"https://cloud-{cdn_tier}-4.avking.xyz/20261119/{stream_id}/1080p/video.m3u8?vid=old"
+    new_url = f"https://cloud-{cdn_tier}-6.avking.xyz/20261120/{stream_id}/1080p/video.m3u8?vid=new"
+    old_key = m3u8_core.hashlib.sha256(f"hls|url|{m3u8_core.media_identity_url(old_url)}".encode()).hexdigest()
+    output = tmp_path / "movie.ts"
+    media = m3u8_core.parse_playlist(old_url, "#EXTM3U\n#EXTINF:1,\none.ts\n").media
+    job = m3u8_core.DownloadJob(media, output, resume_key=old_key)
+    job._prepare()
+    record = DownloadRecord("r", "video", "hls", page, "www.javrate.com", str(output), "failed", media_key=old_key)
+    current = VideoCandidate("video", new_url, page)
+    lower = replace(current, url=current.url.replace("1080p", "720p"))
+    (job.segment_dir / "unknown-export.ts").write_bytes(b"not a verified fragment")
+    assert _history_retry_candidate_index(record, [lower, current]) is None
+    job._segment_path(media.segments[0]).write_bytes(b"valid")
+    assert _history_retry_candidate_index(record, [lower, current]) == 1
+    assert _history_retry_candidate_index(record, [lower]) is None
+    assert _candidate_media_key(current) == _candidate_media_key(replace(current, url=old_url))
+    assert _candidate_media_key(current) != _candidate_media_key(lower)
+    unrelated_host = replace(current, url=current.url.replace("avking.xyz", "avking.xyz.example.test"))
+    unknown_selector = replace(current, url=current.url + "&id=another")
+    assert _history_retry_candidate_index(record, [unrelated_host, unknown_selector]) is None
+
+
+def test_hls_public_vtt_is_selected_by_default(desktop_ui):
+    app = desktop_ui
+    page = "https://example.com/watch"
+    app.url_var.set(page)
+    app._analysis_url = page
+    track = SubtitleTrack("zh-hant", formats=("vtt",), url="https://example.com/subtitle.vtt")
+    app._on_analysis_done([VideoCandidate("Media", "https://example.com/video.m3u8", page, subtitles=(track,))])
+    assert app._download_preferences().subtitle_languages == ("all",)
+    assert app.subtitle_format_var.get() == "vtt"
+    assert app.embed_subtitle_check.instate(["disabled"])
+
+
 def test_stale_job_ready_cannot_replace_active_job():
     latest = object()
     states = []
-    app = SimpleNamespace(current_job=latest, _set_downloading_state=states.append)
+    app = SimpleNamespace(current_job=latest, queue_stop_event=threading.Event(), _set_downloading_state=states.append)
     UniversalVideoDownloaderApp._handle_event(app, "job_ready", {"job": object()})
     assert app.current_job is latest
     assert states == []
+    UniversalVideoDownloaderApp._handle_event(app, "job_ready", {"job": latest})
+    assert states == [True]
+    app.queue_stop_event.set()
     UniversalVideoDownloaderApp._handle_event(app, "job_ready", {"job": latest})
     assert states == [True]
 
@@ -1716,6 +1924,25 @@ def test_natural_sort_controls_actual_download_order(desktop_ui, monkeypatch):
     monkeypatch.setattr(m3u8_desktop_app.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: workers.append(kw)))
     app._start_download()
     assert [item[0].title for item in workers[0]["args"][0]] == ["Episode 1", "Episode 2", "Episode 10"]
+
+
+def test_candidate_search_matches_quality_format_and_recommendation(desktop_ui):
+    app = desktop_ui
+    _render_demo_candidates(app)
+    items = [replace(item, title=f"Clip {i}", resolution=quality, container="mp4",
+                     playlist_count=0, extractor="Demo")
+             for i, (item, quality) in enumerate(zip(app.candidates, ("480p", "1080p", "720p")))]
+    app._on_analysis_done(items)
+    app.candidate_query_var.set("MP4 Demo")
+    app._apply_candidate_filter()
+    app._select_best_candidate()
+    assert app._selected_candidate().resolution == "1080p"
+    app.candidate_query_var.set("720p mp4")
+    app._apply_candidate_filter()
+    assert len(app.candidate_tree.get_children()) == 1
+    assert not app._selected_candidates()
+    app._select_best_candidate()
+    assert app._selected_candidate().resolution == "720p"
 
 
 def test_filter_is_flushed_before_download_and_busy_filter_is_frozen(desktop_ui, monkeypatch):

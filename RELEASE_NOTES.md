@@ -1,31 +1,21 @@
-# Universal Video Downloader v1.2.0
+# Universal Video Downloader v1.3.0
 
-Windows x64 portable release for public HLS, direct-video, YouTube, and yt-dlp-supported webpage downloads.
+## Install
 
-## Highlights
+| Platform | Artifact | Install |
+| --- | --- | --- |
+| Windows 10 / 11 x64 | `*-windows-x64-setup.exe` | Run the per-user installer. The uninstaller keeps downloads and history. |
+| Windows 10 / 11 x64 | `*-windows-x64.zip` | Extract the whole folder and run `UniversalVideoDownloader.exe`. |
+| Ubuntu 22.04+ / Debian 12+ (amd64 desktop) | `*-linux-amd64.deb` | Install with `sudo apt install ./UniversalVideoDownloader-v1.3.0-linux-amd64.deb`. Launch from the app menu. |
+| macOS 15+ Apple Silicon or Intel | `*-macos-arm64.dmg` or `*-macos-x86_64.dmg` | Open the notarized image and drag the app to Applications. |
 
-- Redesigned desktop workflow with clearer analysis state, media counts, history search, status filters, and keyboard actions.
-- Chrome/Edge active-tab companion that detects public HLS, DASH, and direct-video resources only after an explicit user click.
-- Playlist expansion, quality presets, subtitle selection, FFmpeg capability fallback, and sequential batch downloads.
-- Native HLS `EXT-X-BYTERANGE` support, strict range validation, retries, pause/resume, and persistent task recovery.
-- Privacy-scoped local history and encrypted browser handoff; URL credentials, query strings, and common token fields are redacted before persistence or logging.
+Check `SHA256SUMS-v1.3.0.txt` before installing. Windows builds are not Authenticode-signed and may show an unknown-publisher warning. FFmpeg on PATH is optional, but required for workflows that merge independent tracks or embed subtitles.
 
-## Download
+## Changes
 
-Download `UniversalVideoDownloader-v1.2.0-windows-x64.zip`, extract it, and run `UniversalVideoDownloader.exe`. The archive also contains the optional browser companion and its current-user installation script.
+- More reliable HTTP range validation, cached HLS resume, and sequential retries; before reusing verified segments, the downloader confirms the rendition and layout.
+- Browser handoff keeps the original page as task history. Available public WebVTT captions can be saved separately.
+- On Windows, verified cloud-share codes can be remembered by share using current-user DPAPI. Account passwords and cookies are not collected. Earlier builds did not preserve codes.
+- Windows-only features: Chrome/Edge native companion, bundled Baidu Netdisk connector, and encrypted share-code memory. Linux and macOS support the core downloader and manual PikPak share-code entry.
 
-Verify the ZIP against `SHA256SUMS-v1.2.0.txt` before running it.
-
-## Requirements And Limitations
-
-- Windows 10 or Windows 11, x64.
-- FFmpeg on `PATH` is recommended for separate audio/video streams and subtitle embedding.
-- The portable executable is not code-signed, so Windows SmartScreen may show an unknown-publisher warning. Verify the published SHA-256 checksum and download only from this repository's Release page.
-- DRM, paid-access bypass, browser Cookie import, and account-session extraction are not supported.
-- Site compatibility depends partly on yt-dlp and can change when a website changes.
-
-## Privacy And Compliance
-
-The Release contains only executable/runtime files, the least-privilege browser extension, its installer, and public text documentation. It contains no screenshots, local file listings, download history, browser profiles, Cookies, credentials, tokens, or photo-archive data.
-
-Use the software only for academic research, technical learning, and media you are authorized to download. Do not use it to bypass DRM or other access controls, or to download, distribute, or commercially exploit copyrighted works without permission.
+Packages contain only application/runtime files and public documentation. No screenshots, media, task history, user paths, credentials, or browser profiles. This project is for non-commercial academic research, technical learning and authorized personal backup only. Do not bypass DRM or access restrictions or redistribute media without authorization.

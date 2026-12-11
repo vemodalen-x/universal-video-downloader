@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Universal Video Downloader
+Exec=universal-video-downloader
+Icon=universal-video-downloader
+Terminal=false
+Categories=AudioVideo;Network;
