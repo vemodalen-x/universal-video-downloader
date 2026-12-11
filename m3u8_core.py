@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from functools import lru_cache
+from html.parser import HTMLParser
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Callable, Iterable, Optional
@@ -75,6 +78,7 @@ BAIDUPAN_SHARE_HOSTS = {"pan.baidu.com"}
 BAIDUPCS_EXECUTABLE_ENV = "BAIDUPCS_GO_PATH"
 BAIDUPCS_EXECUTABLE_NAMES = ("BaiduPCS-Go.exe", "BaiduPCS-Go")
 BAIDUPAN_INCOMPLETE_SUFFIXES = (".part", ".download", ".tmp", ".temp")
+BAIDUPAN_TRANSFER_CONFIRMED = "分享链接转存到网盘成功"
 DIRECT_DOWNLOAD_RETRIES = 4
 DIRECT_RETRY_BACKOFF_SECONDS = 0.75
 DIRECT_RANGE_CHUNK_BYTES = 32 * 1024 * 1024
@@ -188,6 +192,7 @@ class SubtitleTrack:
     name: str = ""
     automatic: bool = False
     formats: tuple[str, ...] = ()
+    url: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -490,6 +495,12 @@ def fetch_text_with_fallbacks(
     raise last_error or HlsError("请求失败")
 
 
+def _looks_like_media_document(chunk: bytes) -> bool:
+    return chunk.lstrip(b"\xef\xbb\xbf \t\r\n")[:16].lower().startswith(
+        (b"#extm3u", b"<!doctype html", b"<html", b"<mpd", b"<?xml")
+    )
+
+
 def fetch_binary(
     url: str,
     path: Path,
@@ -497,40 +508,50 @@ def fetch_binary(
     stop_event: Optional[threading.Event] = None,
     chunk_size: int = 256 * 1024,
 ) -> int:
-    request_headers = dict(headers or make_headers())
+    """Resume a whole segment, allowing one fresh request after a rejected offset."""
+
     start_at = path.stat().st_size if path.exists() else 0
-    mode = "ab" if start_at else "wb"
-    request_headers["Accept-Encoding"] = "identity"
-    if start_at:
-        request_headers["Range"] = f"bytes={start_at}-"
-
-    with _http_session().get(url, headers=request_headers, stream=True, timeout=(10, 45)) as response:
-        if response.status_code == 416:
-            path.unlink(missing_ok=True)
-            return fetch_binary(url, path, headers, stop_event, chunk_size)
-        response.raise_for_status()
-
-        if start_at and response.status_code == 206 and _response_range_start(response) != start_at:
-            path.unlink(missing_ok=True)
-            return fetch_binary(url, path, headers, stop_event, chunk_size)
-
-        if start_at and response.status_code != 206:
-            mode = "wb"
-            start_at = 0
-
-        expected_total = _response_total_size(response, start_at)
-        written = start_at
-        with path.open(mode + "") as handle:
-            for chunk in response.iter_content(chunk_size=chunk_size):
-                if stop_event and stop_event.is_set():
-                    raise HlsError("任务已停止")
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                written += len(chunk)
-        if expected_total > 0 and written < expected_total:
-            raise HlsError(f"连接提前结束：预期 {expected_total} 字节，实际 {written} 字节")
-        return written
+    while True:
+        if stop_event and stop_event.is_set():
+            raise HlsError("任务已停止")
+        request_headers = {**(headers or make_headers()), "Accept-Encoding": "identity"}
+        if start_at:
+            request_headers["Range"] = f"bytes={start_at}-"
+        with _http_session().get(url, headers=request_headers, stream=True, timeout=(10, 45)) as response:
+            partial = response.status_code == 206
+            bounds = _response_range_bounds(response) if partial else None
+            if start_at and (response.status_code == 416 or (partial and (not bounds or bounds[0] != start_at))):
+                # Leave cached bytes untouched until the replacement request succeeds.
+                start_at = 0
+                continue
+            response.raise_for_status()
+            if response.status_code not in {200, 206}:
+                raise HlsError("服务器未返回媒体分片")
+            content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if content_type in {"text/html", "application/xhtml+xml", "application/json", "application/problem+json"}:
+                raise HlsError("服务器返回了网页或接口错误，而非媒体分片")
+            if not partial:
+                start_at = 0
+            total = _response_total_size(response, start_at)
+            if partial and (not bounds or bounds[0] != start_at or not total or bounds[1] >= total):
+                raise HlsError("服务器返回了无效的分片续传范围")
+            if response.headers.get("Content-Encoding", "identity").lower().strip() not in {"", "identity"}:
+                raise HlsError("无法安全校验压缩的媒体分片")
+            limit = bounds[1] + 1 if bounds else total
+            written = start_at
+            with path.open("ab" if start_at else "wb") as handle:
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    if stop_event and stop_event.is_set():
+                        raise HlsError("任务已停止")
+                    if not written and _looks_like_media_document(chunk):
+                        raise HlsError("媒体分片地址返回了网页或播放列表")
+                    if limit and written + len(chunk) > limit:
+                        raise HlsError("媒体分片超过服务器声明的长度")
+                    handle.write(chunk)
+                    written += len(chunk)
+            if not written or (total and written != total):
+                raise HlsError(f"分片不完整：预期 {total} 字节，实际 {written} 字节")
+            return written
 
 
 def fetch_binary_range(
@@ -620,6 +641,25 @@ def _parse_byte_range(raw: str) -> tuple[int, Optional[int]]:
     return length, int(parts[1]) if len(parts) == 2 else None
 
 
+def _playlist_child(parent: str, uri: str) -> str:
+    child = urljoin(parent, uri)
+    src, dst = urlsplit(parent), urlsplit(child)
+    if (src.scheme != "https" or not (src.hostname or "").endswith(".avking.xyz")
+            or (src.scheme, src.netloc) != (dst.scheme, dst.netloc) or not src.query):
+        return child
+    fields = dict(parse_qsl(src.query))
+    scope = fields.get("token_path", "")
+    path = unquote(dst.path)
+    if (not fields.get("token") or not fields.get("expires") or not scope.startswith("/")
+            or not scope.endswith("/") or len(scope) < 3 or scope not in path or scope not in unquote(src.path)
+            or path.split(scope, 1)[0] != unquote(src.path).split(scope, 1)[0]
+            or "%" in path or "\\" in path or any(s in {".", ".."} for s in path.split("/"))
+            or "token" in parse_qs(dst.query, keep_blank_values=True)):
+        return child
+    signed = urlencode([(k, fields[k]) for k in ("token", "expires", "token_path", "vid") if k in fields])
+    return urlunsplit(dst._replace(query="&".join(filter(None, (dst.query, signed)))))
+
+
 def parse_playlist(url: str, text: str) -> PlaylistInfo:
     lines = [line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip()]
     if not lines or lines[0] != "#EXTM3U":
@@ -647,7 +687,7 @@ def parse_playlist(url: str, text: str) -> PlaylistInfo:
             bandwidth = _safe_int(pending_stream.get("BANDWIDTH", "0"))
             variants.append(
                 Variant(
-                    url=urljoin(url, line),
+                    url=_playlist_child(url, line),
                     bandwidth=bandwidth,
                     resolution=pending_stream.get("RESOLUTION", ""),
                     codecs=pending_stream.get("CODECS", ""),
@@ -729,7 +769,7 @@ def parse_playlist(url: str, text: str) -> PlaylistInfo:
             sequence_number = media_sequence + media_segment_index
             key = SegmentKey(key.method, key.uri, f"{sequence_number:032x}")
 
-        segment_url = urljoin(url, line)
+        segment_url = _playlist_child(url, line)
         byte_range = None
         if pending_byterange is not None:
             length, offset = pending_byterange
@@ -1310,6 +1350,225 @@ def refresh_pikpak_candidate(
     )
 
 
+def _looks_like_eyny_url(url: str) -> bool:
+    host = (urlparse(url.strip()).hostname or "").lower()
+    return host == "eyny.com" or host.endswith(".eyny.com")
+
+
+def _fetch_eyny_page(
+    source_url: str,
+    referer: str = "",
+    callback: Optional[EventCallback] = None,
+) -> tuple[str, dict[str, str]]:
+    """Read the public player page and leave browser verification to the browser."""
+    headers = make_headers(referer or _default_referer(source_url))
+    text = fetch_text(source_url, headers=headers)
+    if "solvePoW" in text and "crypto.subtle.digest" in text:
+        raise HlsError("Eyny 需要浏览器验证，请用浏览器完成验证后选择已授权的媒体。")
+    return text, headers
+
+
+def _extract_eyny_candidates(text: str, source_url: str) -> list[VideoCandidate]:
+    """Extract only the primary Eyny player variants, excluding related-video previews. @codex-comment"""
+
+    normalized = html.unescape(text).replace("\\/", "/").replace("\\u0026", "&")
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", normalized, flags=re.IGNORECASE | re.DOTALL)
+    page_title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else "Eyny video"
+    page_title = re.sub(r"\s*-\s*伊莉影片區\s*$", "", page_title).strip()
+    page_title = sanitize_file_name(page_title, "Eyny video")
+
+    variants: list[tuple[int, VideoCandidate]] = []
+    resolution_match = re.search(
+        r"const\s+resolution\s*=\s*\{(?P<body>.*?)\}\s*;",
+        normalized,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if resolution_match:
+        for entry in re.finditer(
+            r"(?P<height>\d{2,4})\s*:\s*\{(?P<body>.*?)\}",
+            resolution_match.group("body"),
+            flags=re.DOTALL,
+        ):
+            url_match = re.search(r"\burl\s*:\s*(['\"])(.*?)\1", entry.group("body"), flags=re.DOTALL)
+            if not url_match:
+                continue
+            video_url = urljoin(source_url, url_match.group(2).strip())
+            if not _looks_like_direct_video_url(video_url):
+                continue
+            codec_match = re.search(r"\bcodec\s*:\s*['\"]([A-Za-z0-9._-]+)['\"]", entry.group("body"))
+            codec = codec_match.group(1).upper() if codec_match else "MP4"
+            height = int(entry.group("height"))
+            candidate = _candidate_from_direct_url(video_url, source_url, referer=source_url)
+            candidate.title = f"{page_title} / {height}p {codec}"
+            candidate.resolution = f"{height}p"
+            candidate.extractor = "Eyny"
+            variants.append((height, candidate))
+
+    if not variants:
+        player_match = re.search(
+            r"<video\b(?=[^>]*\bid=['\"]mediaplayer['\"])[^>]*>(?P<body>.*?)</video>",
+            normalized,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if player_match:
+            source_match = re.search(
+                r"<source\b[^>]*\bsrc=['\"]([^'\"]+)['\"]",
+                player_match.group("body"),
+                flags=re.IGNORECASE,
+            )
+            if source_match:
+                video_url = urljoin(source_url, source_match.group(1).strip())
+                if _looks_like_direct_video_url(video_url):
+                    candidate = _candidate_from_direct_url(video_url, source_url, referer=source_url)
+                    candidate.title = page_title
+                    candidate.extractor = "Eyny"
+                    variants.append((0, candidate))
+
+    if not variants:
+        if re.search(r"(?:註冊|登錄|登入).{0,80}(?:會員|觀看|高清)", normalized, flags=re.DOTALL):
+            raise HlsError("Eyny 页面需要登录或会员权限，请先在浏览器确认当前账号可以播放。")
+        raise HlsError("Eyny 主播放器没有返回可下载媒体，请使用浏览器伴侣检测播放请求。")
+    return [candidate for _height, candidate in sorted(variants, key=lambda item: item[0], reverse=True)]
+
+
+def _discover_eyny_candidates(
+    source_url: str,
+    referer: str = "",
+    callback: Optional[EventCallback] = None,
+) -> list[VideoCandidate]:
+    """Return the public Eyny player formats in quality order. @codex-comment"""
+
+    text, _headers = _fetch_eyny_page(source_url, referer, callback)
+    return _extract_eyny_candidates(text, source_url)
+
+
+def _extract_maccms_player_media(text: str) -> Optional[tuple[str, str]]:
+    """Decode a MacCMS player JSON payload into one validated media URL and display title. @codex-comment"""
+
+    marker = re.search(r"\bvar\s+player_aaaa\s*=", text, flags=re.IGNORECASE)
+    if marker is None:
+        return None
+    payload_match = re.search(
+        r"\bvar\s+player_aaaa\s*=\s*(\{.*?\})\s*;?\s*</script>",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if payload_match is None or len(payload_match.group(1)) > 64 * 1024:
+        raise HlsError("MacCMS 播放器数据无效或过大")
+    try:
+        payload = json.loads(payload_match.group(1))
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise HlsError("MacCMS 播放器数据不是有效 JSON") from exc
+    if not isinstance(payload, dict):
+        raise HlsError("MacCMS 播放器数据格式无效")
+
+    raw_url = payload.get("url")
+    if not isinstance(raw_url, str) or not raw_url or len(raw_url) > 32 * 1024:
+        raise HlsError("MacCMS 播放器没有返回有效媒体地址")
+    try:
+        encrypt = int(payload.get("encrypt") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HlsError("MacCMS 播放器加密标记无效") from exc
+    try:
+        if encrypt == 0:
+            media_url = raw_url
+        elif encrypt == 1:
+            media_url = unquote(raw_url)
+        elif encrypt == 2:
+            encoded = raw_url.encode("ascii")
+            decoded = base64.b64decode(encoded + b"=" * (-len(encoded) % 4), validate=True)
+            media_url = unquote(decoded.decode("utf-8"))
+        else:
+            raise HlsError(f"暂不支持的 MacCMS 地址编码：{encrypt}")
+    except (UnicodeError, ValueError) as exc:
+        raise HlsError("MacCMS 媒体地址解码失败") from exc
+
+    parsed = urlparse(media_url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HlsError("MacCMS 媒体地址不是有效的 HTTP(S) URL")
+    if not (_looks_like_playlist_url(media_url) or _looks_like_direct_video_url(media_url)):
+        raise HlsError("MacCMS 播放器返回的不是受支持的媒体格式")
+
+    vod_data = payload.get("vod_data")
+    raw_title = vod_data.get("vod_name") if isinstance(vod_data, dict) else ""
+    title = sanitize_file_name(str(raw_title or "MacCMS video"), "MacCMS video")
+    return media_url.strip(), title
+
+
+class _PlayerLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+        self.preloads = []
+        self.tracks = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "iframe" and values.get("src"):
+            self.frames.append(values["src"])
+        if tag == "link" and values.get("rel") == "preload" and values.get("as") == "fetch" and values.get("href"):
+            self.preloads.append(values["href"])
+        if tag == "track" and values.get("kind") in {"subtitles", "captions"} and values.get("src"):
+            self.tracks.append(values)
+
+
+def _javrate_master(page_url: str, markup: str) -> str:
+    return _javrate_player_media(page_url, markup)[0]
+
+
+def _javrate_player_media(page_url: str, markup: str) -> tuple[str, tuple[SubtitleTrack, ...]]:
+    links = _PlayerLinks()
+    links.feed(markup)
+    for raw in links.frames:
+        frame = urljoin(page_url, raw)
+        target = urlsplit(frame)
+        if (target.scheme, target.netloc, target.path) != ("https", urlsplit(page_url).netloc, "/player/v2"):
+            continue
+        player = _PlayerLinks()
+        player.feed(fetch_text(frame, headers=make_headers(page_url)))
+        for media in player.preloads:
+            parsed = urlsplit(media)
+            if (parsed.scheme == "https" and (parsed.hostname or "").endswith(".avking.xyz")
+                    and parsed.path.endswith(".m3u8") and "token" in parse_qs(parsed.query)):
+                tracks = []
+                for attrs in player.tracks:
+                    url = urljoin(frame, attrs["src"])
+                    subtitle = urlsplit(url)
+                    lang = attrs.get("srclang") or "und"
+                    if (subtitle.scheme == "https" and subtitle.netloc == "subtitle.avking.xyz"
+                            and subtitle.path.lower().endswith(".vtt") and re.fullmatch(r"[a-zA-Z0-9-]{1,35}", lang)):
+                        tracks.append(SubtitleTrack(lang, attrs.get("label") or "", formats=("vtt",), url=url))
+                return media, tuple(tracks)
+        break
+    return "", ()
+
+
+def _javrate_cdn_path(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or not re.fullmatch(r"cloud-(?:hot|warm)-[0-9]+\.avking\.xyz", parts.netloc):
+        return ""
+    if set(parse_qs(parts.query, keep_blank_values=True)) - {"token", "expires", "token_path", "vid"}:
+        return ""
+    match = re.fullmatch(r"/\d{8}/([0-9a-fA-F-]{36}/\d+p/[\w.-]+)", parts.path, flags=re.ASCII)
+    return match[1] if match else ""
+
+
+def javrate_stream_identity(page_url: str, playlist_url: str) -> str:
+    """Identify one official rendition without its temporary CDN route."""
+    try:
+        page = urlsplit(page_url)
+    except ValueError:
+        return ""
+    if page.scheme != "https" or page.netloc not in {"www.javrate.com", "javrate.com"}:
+        return ""
+    movie = re.fullmatch(r"/movie/detail/([0-9a-fA-F-]{36})\.html", page.path)
+    cdn_path = _javrate_cdn_path(playlist_url)
+    return f"javrate:{movie[1].lower()}:{cdn_path}" if movie and cdn_path.endswith(".m3u8") else ""
+
+
 def discover_candidates(
     source_url: str,
     referer: str = "",
@@ -1337,6 +1596,9 @@ def _discover_candidates_impl(
     if _looks_like_pikpak_share_url(source_url):
         return _discover_pikpak_candidates(source_url, access_code, callback)
 
+    if _looks_like_eyny_url(source_url):
+        return _discover_eyny_candidates(source_url, referer, callback)
+
     if _looks_like_youtube_url(source_url):
         return _discover_youtube_candidates(source_url, callback)
 
@@ -1360,6 +1622,8 @@ def _discover_candidates_impl(
 
     page_headers = make_headers(referer or _default_referer(source_url))
     direct_urls: list[str] = []
+    player_title = ""
+    player_subtitles: tuple[SubtitleTrack, ...] = ()
     if _looks_like_direct_video_url(source_url):
         return [_candidate_from_direct_url(source_url, source_url, referer=referer or _default_referer(source_url))]
     if _looks_like_playlist_url(source_url):
@@ -1372,10 +1636,28 @@ def _discover_candidates_impl(
                 _header_candidates(source_url, referer=referer, source_url=source_url),
             )
             page_referer = page_headers.get("Referer") or source_url
-            discovered_urls = find_m3u8_urls(source_url, text)
-            discovered_urls.extend(_discover_urls_from_scripts(source_url, text, page_headers, callback))
-            unique_urls = _dedupe(discovered_urls)
-            direct_urls = find_direct_video_urls(source_url, text)
+            embedded = ""
+            if parsed_source.hostname in {"www.javrate.com", "javrate.com"} and parsed_source.path.startswith("/movie/detail/"):
+                embedded, player_subtitles = _javrate_player_media(source_url, text)
+            player_media = None
+            if not embedded:
+                try:
+                    player_media = _extract_maccms_player_media(text)
+                except HlsError:
+                    # A bad player marker does not rule out public links elsewhere in the page.
+                    pass
+            if embedded:
+                page_referer = _default_referer(source_url)
+                unique_urls = [embedded]
+            elif player_media is not None:
+                player_url, player_title = player_media
+                unique_urls = [player_url] if _looks_like_playlist_url(player_url) else []
+                direct_urls = [player_url] if _looks_like_direct_video_url(player_url) else []
+            else:
+                discovered_urls = find_m3u8_urls(source_url, text)
+                discovered_urls.extend(_discover_urls_from_scripts(source_url, text, page_headers, callback))
+                unique_urls = _dedupe(discovered_urls)
+                direct_urls = find_direct_video_urls(source_url, text)
         except Exception as exc:
             page_referer = referer or source_url
             unique_urls = []
@@ -1399,11 +1681,14 @@ def _discover_candidates_impl(
             candidates.append(candidate)
             seen.add(candidate.url)
 
+    playlist_denied = None
     for playlist_url in unique_urls:
         header_candidates = _header_candidates(playlist_url, referer=referer or page_referer, source_url=source_url)
         try:
             info, effective_headers = load_playlist_info_with_fallbacks(playlist_url, header_candidates)
         except Exception as exc:
+            if isinstance(exc, requests.HTTPError) and _direct_error_status(exc) in {401, 403}:
+                playlist_denied = exc
             _emit(
                 callback,
                 "log",
@@ -1450,11 +1735,25 @@ def _discover_candidates_impl(
                 candidates.append(candidate)
                 seen.add(candidate.url)
 
+    if player_subtitles:
+        for candidate in candidates:
+            if candidate.source_type == "hls" and javrate_stream_identity(source_url, candidate.url):
+                candidate.subtitles = player_subtitles
+    if player_title:
+        for candidate in candidates:
+            quality = candidate.resolution or candidate.container.upper()
+            candidate.title = f"{player_title} / {quality}" if quality else player_title
+            candidate.extractor = "MacCMS"
     candidates = rank_candidates(candidates)
     if not candidates:
-        if preferred_ytdlp_error is not None:
-            raise preferred_ytdlp_error
-        return _discover_ytdlp_candidates(source_url, callback)
+        try:
+            if preferred_ytdlp_error is not None:
+                raise preferred_ytdlp_error
+            return _discover_ytdlp_candidates(source_url, callback)
+        except HlsError:
+            if playlist_denied is not None:
+                raise playlist_denied
+            raise
     return candidates
 
 
@@ -1645,6 +1944,8 @@ def find_direct_video_urls(base_url: str, text: str) -> list[str]:
     normalized = html.unescape(text)
     normalized = normalized.replace("\\/", "/").replace("\\u0026", "&")
     extension_pattern = "|".join(re.escape(ext.lstrip(".")) for ext in sorted(DIRECT_VIDEO_EXTENSIONS))
+    # Match a complete extension, not a prefix of a script identifier or thumbnail suffix.
+    extension_pattern = rf"(?:{extension_pattern})(?![\w./%-])"
     patterns = [
         rf"https?://[^\s'\"<>]+?\.({extension_pattern})(?:\?[^\s'\"<>]*)?",
         rf"//[^\s'\"<>]+?\.({extension_pattern})(?:\?[^\s'\"<>]*)?",
@@ -1681,7 +1982,9 @@ def media_identity_url(value: str) -> str:
     parsed = urlsplit(value.strip())
     query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
              if key.lower() not in volatile and not key.lower().startswith(("x-amz-", "x-goog-"))]
-    base = redact_url(value)
+    # Logging removes path credentials; identity must retain resource distinctions.
+    public_parts = urlsplit(redact_url(value))
+    base = urlunsplit(public_parts._replace(path=parsed.path))
     return base + ("?" + urlencode(sorted(query)) if query else "")
 
 
@@ -1706,7 +2009,7 @@ def sanitize_file_name(value: str, default: str = "video") -> str:
 
 
 def redact_url(value: str) -> str:
-    """Remove credentials, query parameters, and fragments from a URL before persistence or logging."""
+    """Remove credentials, explicit path tokens, queries and fragments from diagnostic URLs."""
 
     try:
         parsed = urlsplit(value.strip())
@@ -1715,13 +2018,21 @@ def redact_url(value: str) -> str:
     if not parsed.scheme or not parsed.netloc:
         return value.split("?", 1)[0].split("#", 1)[0]
     host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
     try:
         port = parsed.port
     except ValueError:
         port = None
     if port:
         host = f"{host}:{port}"
-    return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    path = re.sub(
+        r"(/(?:token|access_token|signature|auth)/)(?:\d{9,13}/)?[^/]+",
+        r"\1REDACTED",
+        parsed.path,
+        flags=re.IGNORECASE,
+    )
+    return urlunsplit((parsed.scheme, host, path, "", ""))
 
 
 def redact_sensitive_text(value: str) -> str:
@@ -1746,7 +2057,13 @@ def redact_sensitive_text(value: str) -> str:
 
 
 def default_history_path() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        state_home = Path(os.environ.get("XDG_STATE_HOME", ""))
+        base = state_home if state_home.is_absolute() else Path.home() / ".local" / "state"
     return base / "UniversalVideoDownloader" / "history.json"
 
 
@@ -1893,9 +2210,14 @@ def classify_error(error: object) -> UserFacingError:
 
     response = getattr(error, "response", None)
     status_code = int(getattr(response, "status_code", 0) or 0)
-    match = re.search(r"\b(401|403|404|429|5\d\d)\b", detail)
+    match = re.search(
+        r"\b(?:HTTP(?:\s+Error)?|status(?:\s+code)?)\s*[:=]?\s*(401|403|404|429|5\d\d)\b"
+        r"|\b(401|403|404|429|5\d\d)\s+(?:Client|Server)\s+Error\b",
+        detail,
+        flags=re.IGNORECASE,
+    )
     if not status_code and match:
-        status_code = int(match.group(1))
+        status_code = int(match.group(1) or match.group(2))
     if status_code in {401, 403}:
         return UserFacingError("access_denied", "资源拒绝访问", "服务器要求有效的访问上下文，或链接已经过期。", "先在浏览器确认你有权访问；必要时更新 Referer 后重试。", False, detail)
     if status_code == 404:
@@ -1917,6 +2239,54 @@ def classify_error(error: object) -> UserFacingError:
     return UserFacingError("unknown", "任务未完成", "下载器遇到未分类的错误。", "查看活动日志中的技术详情后重试。", True, detail)
 
 
+def _hls_manifest(directory: Path, output: Path) -> dict:
+    try:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict) and isinstance(manifest.get("output_path"), str):
+            if os.path.normcase(os.path.abspath(manifest["output_path"])) == os.path.normcase(str(output.resolve())):
+                return manifest
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def legacy_hls_playlist_url(output: Path, media_key: str) -> str:
+    """Prove that a legacy history fingerprint describes this cache and that some fragments remain."""
+    digest = hashlib.sha1(f"{media_key}|{output.resolve()}".encode()).hexdigest()[:16]
+    directory = output.parent / ".m3u8_resume" / digest
+    manifest = _hls_manifest(directory, output)
+    url = manifest.get("playlist_url")
+    segments = manifest.get("segments")
+    if not isinstance(url, str) or not isinstance(segments, list) or not _javrate_cdn_path(url):
+        return ""
+    legacy_key = manifest.get("legacy_media_key") or _legacy_hls_media_key(url)
+    if legacy_key != media_key:
+        return ""
+    for row in segments:
+        name = row.get("file_name") if isinstance(row, dict) else None
+        if isinstance(name, str) and re.fullmatch(r"\d+\.[a-zA-Z0-9]+", name):
+            try:
+                path = directory / "segments" / name
+                if path.is_file() and path.stat().st_size > 0:
+                    return url
+            except OSError:
+                continue
+    return ""
+
+
+def _legacy_hls_media_key(url: str) -> str:
+    return hashlib.sha256(f"hls|url|{media_identity_url(url)}".encode()).hexdigest()
+
+
+def _manifest_key_reference(key: dict | None) -> dict | None:
+    if not isinstance(key, dict) or not isinstance(key.get("uri"), str):
+        return key
+    return {
+        **{name: value for name, value in key.items() if name != "uri"},
+        "uri_hash": hashlib.sha256(key["uri"].encode()).hexdigest(),
+    }
+
+
 class DownloadJob:
     def __init__(
         self,
@@ -1928,6 +2298,8 @@ class DownloadJob:
         keep_cache: bool = True,
         callback: Optional[EventCallback] = None,
         resume_key: str = "",
+        source_page: str = "",
+        subtitles: tuple[SubtitleTrack, ...] = (),
     ) -> None:
         """Prepare an HLS job and adopt resumable data for the same stable media/output identity. @codex-comment"""
 
@@ -1944,8 +2316,15 @@ class DownloadJob:
         self.lock = threading.Lock()
         self.combine_lock = threading.Lock()
         self.status: dict[int, str] = {}
+        self._status_counts: Counter[str] = Counter()
         self.errors: dict[int, str] = {}
         self.key_cache: dict[str, bytes] = {}
+        self.refresh_lock = threading.Lock()
+        self.refresh_page = source_page if javrate_stream_identity(source_page, playlist.url) else ""
+        self.refreshed_playlist: MediaPlaylist | None = None
+        self.refresh_generation = 0
+        self.refresh_needed = False
+        self.subtitles = subtitles
         self.bytes_done = 0
         self.resume_key = resume_key or redact_url(playlist.url)
         self.cache_dir = self._cache_root()
@@ -1969,25 +2348,25 @@ class DownloadJob:
     def run(self) -> None:
         try:
             self._prepare()
-            pending = [segment.index for segment in self.playlist.segments if self.status.get(segment.index) != "done"]
+            queue: Queue[Segment] = Queue()
+            for segment in self.playlist.segments:
+                if self.status[segment.index] != "done":
+                    queue.put(segment)
+            pending = queue.qsize()
             _emit(
                 self.callback,
                 "started",
                 total=len(self.playlist.segments),
-                pending=len(pending),
+                pending=pending,
                 cache_dir=str(self.cache_dir),
             )
             for index, status in sorted(self.status.items()):
                 _emit(self.callback, "segment", index=index, status=status)
             self._emit_progress()
 
-            queue: Queue[int] = Queue()
-            for index in pending:
-                queue.put(index)
-
             workers = [
                 threading.Thread(target=self._worker, args=(queue,), daemon=True)
-                for _ in range(min(self.concurrency, max(1, len(pending))))
+                for _ in range(min(self.concurrency, pending))
             ]
             for worker in workers:
                 worker.start()
@@ -2003,10 +2382,13 @@ class DownloadJob:
             missing = [segment.index for segment in self.playlist.segments if self.status.get(segment.index) != "done"]
             if failed or missing:
                 self._write_manifest()
-                _emit(self.callback, "failed", failed=len(failed), missing=len(missing))
+                reason = self.errors.get(min(failed), "") if failed else ""
+                _emit(self.callback, "failed", failed=len(failed), missing=len(missing),
+                      message=f"还有 {len(missing)} 个分片未完成" + (f"：{reason}" if reason else ""))
                 return
 
             self.combine(require_all=True)
+            self._save_subtitles()
             _emit(self.callback, "completed", output=str(self.output_path))
         except Exception as exc:
             _emit(self.callback, "fatal", message=str(exc))
@@ -2035,7 +2417,7 @@ class DownloadJob:
         for segment in segments:
             path = self._segment_path(segment)
             try:
-                if path.is_file() and path.stat().st_size > 0:
+                if self._cached_segment_size(path):
                     available.append(path)
             except OSError:
                 continue
@@ -2071,38 +2453,40 @@ class DownloadJob:
     def _prepare(self) -> None:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self.segment_dir.mkdir(parents=True, exist_ok=True)
+        if self.refresh_page and (self.manifest_path.exists() or any(self.segment_dir.iterdir())):
+            if not self._compatible_manifest(_hls_manifest(self.cache_dir, self.output_path)):
+                raise HlsError("续传缓存与当前播放列表不一致；已保留缓存，请检查版本或另存文件")
+        statuses = {}
         bytes_done = 0
         for segment in self.playlist.segments:
-            path = self._segment_path(segment)
-            self.status[segment.index] = "done" if path.exists() and path.stat().st_size > 0 else "pending"
-            if self.status[segment.index] == "done":
-                bytes_done += path.stat().st_size
+            size = self._cached_segment_size(self._segment_path(segment))
+            statuses[segment.index] = "done" if size else "pending"
+            bytes_done += size
         with self.lock:
+            self.status = statuses
+            self._status_counts = Counter(statuses.values())
+            self.errors.clear()
             self.bytes_done = bytes_done
         self._write_manifest()
 
-    def _worker(self, queue: Queue[int]) -> None:
-        segment_by_index = {segment.index: segment for segment in self.playlist.segments}
+    def _worker(self, queue: Queue[Segment]) -> None:
         while not self.stop_event.is_set():
-            self.pause_event.wait(0.2)
-            if not self.pause_event.is_set():
+            if not self.pause_event.wait(0.2):
                 continue
             try:
-                index = queue.get_nowait()
+                segment = queue.get_nowait()
             except Empty:
                 return
 
-            segment = segment_by_index[index]
+            index = segment.index
             try:
-                if self.status.get(index) == "done":
-                    continue
                 self._set_status(index, "downloading")
                 self._download_with_retries(segment)
                 self._set_status(index, "done")
             except Exception as exc:
-                self.errors[index] = str(exc)
+                self.errors[index] = redact_sensitive_text(str(exc))
                 self._set_status(index, "error")
-                _emit(self.callback, "log", level="error", message=f"分片 {index + 1} 下载失败：{exc}")
+                _emit(self.callback, "log", level="error", message=f"分片 {index + 1} 下载失败：{self.errors[index]}")
             finally:
                 queue.task_done()
 
@@ -2111,18 +2495,33 @@ class DownloadJob:
         for attempt in range(1, self.retries + 1):
             if self.stop_event.is_set():
                 raise HlsError("任务已停止")
+            generation = self.refresh_generation
             try:
                 self._download_segment(segment)
                 return
             except Exception as exc:
                 last_error = exc
+                if self.refresh_page and _direct_error_status(exc) == 403:
+                    with self.refresh_lock:
+                        if generation == self.refresh_generation:
+                            self.refresh_needed = True
                 if attempt < self.retries and not self.stop_event.is_set():
                     time.sleep(0.6 * attempt)
         raise last_error or HlsError("未知下载错误")
 
     def _download_segment(self, segment: Segment) -> None:
+        if self.refresh_page:
+            with self.refresh_lock:
+                active = self.refreshed_playlist or self.playlist
+                expiry = parse_qs(urlsplit(active.url).query).get("expires", [""])[0]
+                if self.refresh_needed or (expiry.isdigit() and int(expiry) <= time.time() + 15):
+                    active = self._refresh_hls_playlist()
+                    self.refreshed_playlist = active
+                    self.refresh_generation += 1
+                    self.refresh_needed = False
+                segment = active.segments[segment.index]
         final_path = self._segment_path(segment)
-        if final_path.exists() and final_path.stat().st_size > 0:
+        if self._cached_segment_size(final_path):
             return
 
         part_path = final_path.with_suffix(final_path.suffix + ".part")
@@ -2138,14 +2537,91 @@ class DownloadJob:
             fetch_binary(segment.url, part_path, headers=self.headers, stop_event=self.stop_event)
 
         if segment.key:
-            data = part_path.read_bytes()
-            decrypted = self._decrypt_segment(segment, data)
-            final_path.write_bytes(decrypted)
+            decrypted = self._decrypt_segment(segment, part_path.read_bytes())
+            # Only the final name is eligible for resume or a concurrent partial export.
+            staging = final_path.with_suffix(final_path.suffix + ".decrypting")
+            try:
+                if not decrypted or staging.write_bytes(decrypted) != len(decrypted):
+                    raise HlsError("解密分片未完整写入缓存")
+                staging.replace(final_path)
+            finally:
+                staging.unlink(missing_ok=True)
             part_path.unlink(missing_ok=True)
         else:
             part_path.replace(final_path)
         with self.lock:
             self.bytes_done += final_path.stat().st_size
+
+    def _save_subtitles(self) -> None:
+        for track in self.subtitles:
+            if not track.url or not re.fullmatch(r"[a-zA-Z0-9-]{1,35}", track.language):
+                continue
+            target = self.output_path.with_suffix(f".{track.language}.vtt")
+            staging = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.part")
+            try:
+                if target.exists():
+                    continue
+                with _http_session().get(track.url, headers=self.headers, stream=True, timeout=(10, 15)) as response:
+                    response.raise_for_status()
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        data.extend(chunk)
+                        if self.stop_event.is_set() or len(data) > 8 * 1024 * 1024:
+                            raise HlsError("字幕下载已停止或字幕过大")
+                if not re.match(rb"(?:\xef\xbb\xbf)?WEBVTT(?:[ \t\r\n]|$)", data):
+                    raise HlsError("服务器没有返回 WebVTT 字幕")
+                if staging.write_bytes(data) != len(data):
+                    raise HlsError("字幕没有完整写入")
+                # Exclusive publication keeps an already saved subtitle intact.
+                if os.name == "nt":
+                    staging.rename(target)
+                else:
+                    os.link(staging, target)
+                _emit(self.callback, "log", message=f"已保存字幕：{target.name}")
+            except (OSError, requests.RequestException, HlsError) as exc:
+                _emit(self.callback, "log", level="warning", message=f"视频已保存，字幕未完成：{redact_sensitive_text(str(exc))}")
+            finally:
+                try:
+                    staging.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _compatible_manifest(self, manifest: dict) -> bool:
+        url, rows = manifest.get("playlist_url"), manifest.get("segments")
+        identity = javrate_stream_identity(self.refresh_page, self.playlist.url)
+        if not identity or not isinstance(url, str) or javrate_stream_identity(self.refresh_page, url) != identity:
+            return False
+        if not isinstance(rows, list) or len(rows) != len(self.playlist.segments):
+            return False
+        for row, segment in zip(rows, self.playlist.segments):
+            if not isinstance(row, dict) or not isinstance(row.get("url"), str):
+                return False
+            path = _javrate_cdn_path(segment.url)
+            old = {**row, "url": path}
+            new = {**asdict(segment), "url": path}
+            old_path = old.pop("route_path", "") if manifest.get("version") == 2 else _javrate_cdn_path(row["url"])
+            old["key"] = _manifest_key_reference(old.get("key"))
+            new["key"] = _manifest_key_reference(new["key"])
+            if not path or old_path != path or old != new:
+                return False
+        return True
+
+    def _refresh_hls_playlist(self) -> MediaPlaylist:
+        master = _javrate_master(self.refresh_page, fetch_text(self.refresh_page))
+        if not master:
+            raise HlsError("播放器没有返回更新的播放列表")
+        info = load_playlist_info(master, self.headers)
+        if info.media is None:
+            identity = javrate_stream_identity(self.refresh_page, self.playlist.url)
+            matches = [v.url for v in info.variants if javrate_stream_identity(self.refresh_page, v.url) == identity]
+            if len(matches) != 1:
+                raise HlsError("更新后的播放列表未找到原画质；已保留缓存")
+            info = load_playlist_info(matches[0], self.headers)
+        if info.media is None or not self._compatible_manifest({
+            "playlist_url": info.media.url, "segments": [asdict(s) for s in info.media.segments],
+        }):
+            raise HlsError("更新后的分片布局已变化；已保留缓存，请重新解析")
+        return info.media
 
     def _decrypt_segment(self, segment: Segment, data: bytes) -> bytes:
         if AES is None or unpad is None:
@@ -2177,17 +2653,20 @@ class DownloadJob:
 
     def _set_status(self, index: int, status: str) -> None:
         with self.lock:
-            self.status[index] = status
+            previous = self.status[index]
+            if previous != status:
+                self._status_counts[previous] -= 1
+                self._status_counts[status] += 1
+                self.status[index] = status
         _emit(self.callback, "segment", index=index, status=status)
         self._emit_progress()
 
     def _emit_progress(self) -> None:
         with self.lock:
-            values = list(self.status.values())
+            done = self._status_counts["done"]
+            failed = self._status_counts["error"]
+            downloading = self._status_counts["downloading"]
             bytes_done = self.bytes_done
-        done = values.count("done")
-        failed = values.count("error")
-        downloading = values.count("downloading")
         _emit(
             self.callback,
             "progress",
@@ -2199,12 +2678,20 @@ class DownloadJob:
         )
 
     def _write_manifest(self) -> None:
+        segments = []
+        for segment in self.playlist.segments:
+            row = asdict(segment)
+            row["url"] = redact_url(segment.url)
+            row["route_path"] = _javrate_cdn_path(segment.url)
+            row["key"] = _manifest_key_reference(row["key"])
+            segments.append(row)
         payload = {
-            "version": 1,
-            "playlist_url": self.playlist.url,
+            "version": 2,
+            "playlist_url": redact_url(self.playlist.url),
+            "legacy_media_key": _legacy_hls_media_key(self.playlist.url),
             "output_path": str(self.output_path),
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "segments": [asdict(segment) for segment in self.playlist.segments],
+            "segments": segments,
             "status": self.status,
             "errors": self.errors,
         }
@@ -2212,6 +2699,14 @@ class DownloadJob:
 
     def _segment_path(self, segment: Segment) -> Path:
         return self.segment_dir / segment.file_name
+
+    @staticmethod
+    def _cached_segment_size(path: Path) -> int:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
     def _cache_root(self) -> Path:
         """Derive an HLS cache location that survives temporary URL signature changes. @codex-comment"""
@@ -2227,6 +2722,30 @@ class DownloadJob:
             return
         cache_parent = self.cache_dir.parent
         if not cache_parent.is_dir():
+            return
+        if self.refresh_page:
+            matches = []
+            incompatible = False
+            identity = javrate_stream_identity(self.refresh_page, self.playlist.url)
+            for directory in cache_parent.iterdir():
+                if not directory.is_dir():
+                    continue
+                manifest = _hls_manifest(directory, self.output_path)
+                previous = manifest.get("playlist_url")
+                if isinstance(previous, str) and javrate_stream_identity(self.refresh_page, previous) == identity:
+                    if not any(self._cached_segment_size(directory / "segments" / seg.file_name) for seg in self.playlist.segments):
+                        continue
+                    if self._compatible_manifest(manifest):
+                        matches.append(directory)
+                    else:
+                        incompatible = True
+            if len(matches) == 1:
+                try:
+                    matches[0].replace(self.cache_dir)
+                except OSError:
+                    self.cache_dir = matches[0]
+            elif matches or incompatible:
+                raise PlaylistParseError("续传缓存不能唯一匹配当前播放列表；旧缓存已保留")
             return
 
         legacy_source = f"{self.playlist.url}|{self.output_path.resolve()}"
@@ -2339,7 +2858,7 @@ class BaiduPanDownloadJob:
                 return
             if transfer_code != 0 or _baidupan_output_failed(transfer_output):
                 raise _baidupan_error_from_output(transfer_output, bool(code))
-            if "分享链接转存到网盘成功" not in transfer_output or "下载结束" not in transfer_output:
+            if BAIDUPAN_TRANSFER_CONFIRMED not in transfer_output or "下载结束" not in transfer_output:
                 raise HlsError("百度网盘连接器未确认下载完成")
 
             incomplete_after = _snapshot_incomplete_files(self.output_dir)
@@ -2384,12 +2903,16 @@ class BaiduPanDownloadJob:
         with self.lock:
             self.process = process
         output_lines: deque[str] = deque(maxlen=400)
+        transfer_confirmed = False
         try:
             if process.stdout is not None:
                 for raw_line in process.stdout:
                     line = raw_line.strip()
                     if line:
                         output_lines.append(line)
+                        if emit_progress and not transfer_confirmed and BAIDUPAN_TRANSFER_CONFIRMED in line:
+                            transfer_confirmed = True
+                            _emit(self.callback, "share_access_confirmed")
                         if emit_progress and ("↓" in line or "%" in line):
                             self._mark_done(min(95, self.last_done + 1))
                             self._emit_progress(self.last_done, downloading=1)
@@ -2835,9 +3358,7 @@ class DirectDownloadJob:
                             return
                         if not chunk:
                             continue
-                        if written == 0 and chunk.lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith(
-                            (b"#extm3u", b"<!doctype html", b"<html", b"<mpd", b"<?xml")
-                        ):
+                        if written == 0 and _looks_like_media_document(chunk):
                             raise HlsError("媒体地址返回了网页或播放列表，请重新解析媒体。")
                         if response_end and written + len(chunk) > response_end:
                             raise DirectResumeError("服务器返回的数据超过声明范围，拒绝写入多余数据。")
@@ -3337,13 +3858,6 @@ def _response_range_bounds(response: requests.Response) -> Optional[tuple[int, i
     return (start, end) if end >= start else None
 
 
-def _response_range_start(response: requests.Response) -> Optional[int]:
-    """Return the first byte declared by a 206 response, or None when it is malformed."""
-
-    bounds = _response_range_bounds(response)
-    return bounds[0] if bounds else None
-
-
 def _direct_error_status(error: Exception) -> int:
     response = getattr(error, "response", None)
     return int(getattr(response, "status_code", 0) or 0)
@@ -3376,10 +3890,16 @@ def _normalize_iv(value: Optional[str]) -> Optional[str]:
 
 
 def _resolution_area(resolution: str) -> int:
-    match = re.match(r"(\d+)x(\d+)", resolution or "")
-    if not match:
-        return 0
-    return int(match.group(1)) * int(match.group(2))
+    """Rank exact dimensions by area; approximate height-only labels at 16:9."""
+    label = (resolution or "").strip()
+    match = re.fullmatch(r"(\d{1,6})\s*[xX×]\s*(\d{1,6})", label)
+    if match:
+        return int(match.group(1)) * int(match.group(2))
+    height_match = re.fullmatch(r"(\d{1,6})[pi](?:\d{1,3})?", label, flags=re.IGNORECASE)
+    if height_match:
+        height = int(height_match.group(1))
+        return round(height * 16 / 9) * height
+    return 0
 
 
 def _safe_int(value: str) -> int:

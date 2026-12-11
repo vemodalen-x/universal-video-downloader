@@ -15,6 +15,7 @@ from tools.verify_release_package import (
     REQUIRED_ENTRIES,
     PackageScanError,
     find_latest_package,
+    scan_native_bundle,
     scan_package,
     scan_source_tree,
 )
@@ -69,6 +70,36 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
     assert result.archive == archive.resolve()
     assert result.entry_count == len(REQUIRED_ENTRIES)
     assert len(result.sha256) == 64
+
+
+@pytest.mark.parametrize("name, payload", [
+    ("share_codes/cache.bin", b"synthetic"),
+    ("user-screenshot.png", b"synthetic"),
+    ("history.json", b"{}"),
+    ("settings.txt", _bearer_credential().encode()),
+    ("settings.txt", _local_user_path().encode()),
+    ("settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
+])
+def test_native_bundle_rejects_private_payloads(tmp_path, name, payload):
+    file = tmp_path / name
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(payload)
+    with pytest.raises(PackageScanError, match="forbidden data"):
+        scan_native_bundle(tmp_path)
+
+
+def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_path):
+    root = tmp_path / "bundle"
+    root.mkdir()
+    (root / "app_icon_v2_64.png").write_bytes(b"public icon")
+    (root / "README.md").write_text("Public instructions", encoding="utf-8")
+    scan_native_bundle(root)
+    try:
+        (root / "external").symlink_to(tmp_path)
+    except OSError:
+        pytest.skip("Symlinks not permitted")
+    with pytest.raises(PackageScanError, match="external"):
+        scan_native_bundle(root)
 
 
 def test_scan_package_rejects_missing_required_entry(tmp_path: Path) -> None:
@@ -363,7 +394,7 @@ def test_scan_source_tree_rejects_arbitrary_absolute_paths_in_text(tmp_path: Pat
         scan_source_tree(tmp_path, ["settings.json"])
 
 
-def test_v1_2_0_release_metadata_is_consistent() -> None:
+def test_release_metadata_is_consistent() -> None:
     root = Path(__file__).resolve().parents[1]
     manifest = json.loads((root / "browser_extension" / "manifest.json").read_text(encoding="utf-8"))
     version_info = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
@@ -375,15 +406,15 @@ def test_v1_2_0_release_metadata_is_consistent() -> None:
     app_spec = (root / "UniversalVideoDownloader.spec").read_text(encoding="utf-8")
     release_workflow = (root / ".github" / "workflows" / "release-windows.yml").read_text(encoding="utf-8")
 
-    assert manifest["version"] == "1.2.0"
-    assert "ProductVersion', u'1.2.0'" in version_info
-    assert "FileVersion', u'1.2.0.0'" in version_info
-    assert "ProductVersion', u'1.2.0'" in bridge_version_info
-    assert "FileVersion', u'1.2.0.0'" in bridge_version_info
+    version = manifest["version"]
+    assert f"ProductVersion', u'{version}'" in version_info
+    assert f"FileVersion', u'{version}.0'" in version_info
+    assert f"ProductVersion', u'{version}'" in bridge_version_info
+    assert f"FileVersion', u'{version}.0'" in bridge_version_info
     assert "UniversalVideoDownloaderBridge.exe" in bridge_version_info
-    assert "`v1.2.0`" in readme
-    assert "## v1.2.0" in changelog
-    assert "# Universal Video Downloader v1.2.0" in release_notes
+    assert f"v{version}" in readme
+    assert f"## v{version}" in changelog
+    assert f"# Universal Video Downloader v{version}" in release_notes
     assert "requirements-release.txt" in build_script
     assert "BaiduPCS-Go-v$connectorVersion-windows-x64.zip" in build_script
     assert "ce72b3155a710b7c4a2b15611c3aebd11a057d7cccf0529e7703bdde04f0aa30" in build_script
@@ -414,12 +445,11 @@ def test_v1_2_0_release_metadata_is_consistent() -> None:
     assert "| mdurl | MIT |" in third_party_notices
     assert "pytest==9.1.1" in release_requirements
     assert "ruff==0.15.22" in release_requirements
-    assert "git rev-parse origin/main" in release_workflow
-    assert "$mainCommit -ne $env:GITHUB_SHA" in release_workflow
-    assert "runs-on: windows-2022" in release_workflow
-    assert release_workflow.count("python -m pip install") == 1
+    assert 'test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"' in release_workflow
+    assert all(runner in release_workflow for runner in ("windows-2022", "ubuntu-22.04", "macos-15", "macos-15-intel"))
+    assert release_workflow.count("python -m pip install --require-hashes") == 2
     assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in release_workflow
     assert "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" in release_workflow
-    assert "needs: build" in release_workflow
+    assert "needs: native-build" in release_workflow
     assert '$fileVersion = "$version.0"' in release_workflow
     assert '$binary.VersionInfo.ProductVersion -ne $version' in release_workflow

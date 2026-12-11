@@ -23,8 +23,9 @@ Universal Video Downloader includes or relies on open-source components. The pro
 | websockets | BSD-3-Clause | Optional yt-dlp transport support |
 | cryptography | Apache-2.0 / BSD-3-Clause / PSF-2.0 | TLS and optional HTTP transport support |
 | Pillow | HPND | Development-only brand asset generation tooling |
-| PyInstaller | GPL-2.0-or-later with bootloader exception | Windows packaging |
+| PyInstaller | GPL-2.0-or-later with bootloader exception | Native application packaging |
+| Inno Setup | Inno Setup license | Windows installer build tool |
 
-Runtime and packaging versions for the Windows release are fixed in `requirements-release.txt`; development-only versions are fixed in `requirements-dev.txt`. The BaiduPCS-Go Windows archive and executable are independently SHA-256 pinned by `build.ps1`, and its full Apache-2.0 text is shipped as `BaiduPCS-Go-LICENSE.txt`. Full source is available from the [BaiduPCS-Go upstream repository](https://github.com/qjfoidnh/BaiduPCS-Go/tree/v4.0.2).
+Runtime and packaging versions are fixed in `requirements-release.txt` (Windows) and `requirements-release-unix.txt` (Linux and macOS). Development-only versions are fixed in `requirements-dev.txt`. The BaiduPCS-Go Windows archive and executable are independently SHA-256 pinned by `build.ps1`, and its full Apache-2.0 text is shipped as `BaiduPCS-Go-LICENSE.txt`. Full source is available from the [BaiduPCS-Go upstream repository](https://github.com/qjfoidnh/BaiduPCS-Go/tree/v4.0.2).
 
 No third-party component grants permission to download, redistribute, or commercially exploit copyrighted media without authorization.

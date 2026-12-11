@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v1.3.0
+
+### Desktop Release
+
+- Added a per-user Windows installer, a Debian-format Linux desktop package, and notarized macOS disk images for both CPU architectures.
+- Added native installer smoke tests and a single checksum inventory. Tag builds publish only after every platform passes.
+- Added current-user encrypted share-code recall on Windows, verified HLS cache recovery, and separate WebVTT captions from supported players.
 
 ### Added
 

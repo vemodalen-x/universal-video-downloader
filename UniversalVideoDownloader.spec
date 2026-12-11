@@ -1,14 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import re
+import sys
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('assets\\app_icon_v2.ico', 'assets'), ('assets\\app_brand_v2_40.png', 'assets'), ('assets\\app_icon_v2_64.png', 'assets')]
+version_info = Path('assets/version_info.txt')
+version = re.search(r"ProductVersion', u'(\d+\.\d+\.\d+)'", version_info.read_text(encoding='utf-8'))[1]
+windows = sys.platform == 'win32'
+datas = [('assets/app_icon_v2.ico', 'assets'), ('assets/app_brand_v2_40.png', 'assets'), ('assets/app_icon_v2_64.png', 'assets')]
 binaries = []
 hiddenimports = []
 EXCLUDED_DATA_SUFFIXES = ('.py', '.pyc', '.dist-info/delvewheel')
 # The modules are bundled through hiddenimports/PYZ. Shipping upstream .py/.pyc
 # data would expose extractor fixtures and API test constants without helping runtime.
 # DELVEWHEEL records third-party wheel build paths and is not required at runtime.
-for package in ('yt_dlp', 'curl_cffi'):
+for package in (('yt_dlp', 'curl_cffi') if windows else ('yt_dlp',)):
     tmp_ret = collect_all(package)
     datas += [
         entry
@@ -49,23 +57,33 @@ exe = EXE(
     name='UniversalVideoDownloader',
     debug=False,
     bootloader_ignore_signals=False,
-    strip=False,
+    strip=sys.platform == 'darwin',
     upx=True,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
-    codesign_identity=None,
+    codesign_identity=os.environ.get('UVD_MAC_SIGN_IDENTITY'),
     entitlements_file=None,
-    version='assets\\version_info.txt',
-    icon=['assets\\app_icon_v2.ico'],
+    version=str(version_info) if windows else None,
+    icon=['assets/app_icon_v2.ico'] if windows else None,
 )
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    strip=False,
+    strip=sys.platform == 'darwin',
     upx=True,
     upx_exclude=[],
     name='UniversalVideoDownloader',
 )
+
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        coll,
+        name='Universal Video Downloader.app',
+        icon='build/uvd.icns',
+        bundle_identifier='com.vemodalenx.universal-video-downloader',
+        version=version,
+        info_plist={'CFBundleShortVersionString': version, 'LSMinimumSystemVersion': '15.0'},
+    )

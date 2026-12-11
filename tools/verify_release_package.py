@@ -340,6 +340,38 @@ def scan_source_tree(root: Path, tracked_files: Iterable[str] | None = None) -> 
     return len(paths)
 
 
+def scan_native_bundle(root: Path, *, allow_applications_link: bool = False) -> None:
+    """Scan a fresh non-Windows payload before wrapping it in an installer."""
+    root = root.resolve(strict=True)
+    violations = []
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if FORBIDDEN_ENTRY.search(name) or SCREEN_CAPTURE_NAME.search(name) or any(
+            part in {"share_codes", ".m3u8_resume", ".direct_resume", "browser_inbox.bin", ".DS_Store"}
+            for part in path.relative_to(root).parts
+        ):
+            violations.append(name)
+        if path.is_symlink():
+            applications_link = allow_applications_link and name == "Applications" and path.readlink() == Path("/Applications")
+            if not applications_link and not path.resolve().is_relative_to(root):
+                violations.append(name)
+            continue
+        if Path(name).suffix.lower() in IMAGE_SUFFIXES:
+            if path.name not in {"universal-video-downloader.png", "app_icon_v2.ico", "app_brand_v2_40.png", "app_icon_v2_64.png"} and not any(
+                segment in name for segment in ("/_tk_data/images/", "/tk8.6/images/", "/Tk.framework/")
+            ):
+                violations.append(name)
+        if path.is_file():
+            payload = path.read_bytes()
+            if _contains_secret_marker(payload) or _contains_local_path_marker(
+                payload, scan_all_text_paths=_should_scan_text(name) and name.count("/") < 3,
+                scan_workspace_paths=False, allow_path_templates=True,
+            ):
+                violations.append(name)
+    if violations:
+        raise PackageScanError(f"Native bundle contains forbidden data: {', '.join(sorted(set(violations)))}")
+
+
 def scan_package(archive: Path) -> PackageScanResult:
     archive = archive.resolve()
     if not archive.is_file():
