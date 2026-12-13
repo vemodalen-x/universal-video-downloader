@@ -47,7 +47,7 @@ USER_AGENT = (
 
 DIRECT_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv", ".m4v", ".flv", ".avi", ".wmv"}
 HISTORY_ACTIVE_STATES = {"queued", "preparing", "downloading", "paused"}
-HISTORY_FINAL_STATES = {"completed", "failed", "stopped", "interrupted"}
+HISTORY_FINAL_STATES = {"completed", "failed", "stopped", "interrupted", "subtitle_pending", "skipped"}
 HISTORY_STATES = HISTORY_ACTIVE_STATES | HISTORY_FINAL_STATES
 _HTTP_LOCAL = threading.local()
 
@@ -203,6 +203,22 @@ class DownloadPreferences:
     subtitle_format: str = "srt"
     embed_subtitles: bool = False
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "DownloadPreferences":
+        """Accept only known media settings, never headers, credentials or URLs."""
+        quality = data.get("quality")
+        fmt = data.get("subtitle_format")
+        languages = data.get("subtitle_languages")
+        return cls(
+            quality=quality if quality in ("best", "1080p", "720p", "compact") else "best",
+            subtitle_languages=tuple(
+                lang for lang in languages if isinstance(lang, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,35}", lang)
+            ) if isinstance(languages, (list, tuple)) else (),
+            include_auto_subtitles=data.get("include_auto_subtitles") is True,
+            subtitle_format=fmt if fmt in ("srt", "vtt", "ass") else "srt",
+            embed_subtitles=data.get("embed_subtitles") is True,
+        )
+
 
 @dataclass(frozen=True)
 class FFmpegCapability:
@@ -227,6 +243,13 @@ class DownloadRecord:
     updated_at: float = 0.0
     error_code: str = ""
     error_message: str = ""
+    batch_id: str = ""
+    batch_index: int = 0
+    queued_at: float = 0.0
+    preferences: DownloadPreferences | None = None
+    pending_subtitles: tuple[str, ...] = ()
+    concurrency: int = 8
+    keep_cache: bool = True
 
     @classmethod
     def from_dict(cls, payload: dict) -> "DownloadRecord":
@@ -238,6 +261,8 @@ class DownloadRecord:
         media_key = str(payload.get("media_key") or "").strip().lower()
         if not re.fullmatch(r"[a-f0-9]{64}", media_key):
             media_key = ""
+        preferences = payload.get("preferences")
+        batch_id = str(payload.get("batch_id") or "")
         return cls(
             record_id=str(payload.get("record_id") or ""),
             title=sanitize_file_name(str(payload.get("title") or "video"), "video"),
@@ -252,6 +277,15 @@ class DownloadRecord:
             updated_at=float(payload.get("updated_at") or 0.0),
             error_code=str(payload.get("error_code") or "")[:48],
             error_message=redact_sensitive_text(str(payload.get("error_message") or ""))[:500],
+            batch_id=batch_id if re.fullmatch(r"[a-f0-9]{32}", batch_id) else "",
+            batch_index=max(0, int(payload.get("batch_index") or 0)),
+            queued_at=float(payload.get("queued_at") or payload.get("updated_at") or 0.0),
+            preferences=DownloadPreferences.from_dict(preferences) if isinstance(preferences, dict) else None,
+            pending_subtitles=DownloadPreferences.from_dict(
+                {"subtitle_languages": payload.get("pending_subtitles")}
+            ).subtitle_languages,
+            concurrency=max(1, min(32, int(payload.get("concurrency") or 8))),
+            keep_cache=payload.get("keep_cache") is not False,
         )
 
 
@@ -277,7 +311,7 @@ class DownloadHistoryStore:
     def backup_path(self) -> Path:
         return self.path.with_suffix(self.path.suffix + ".bak")
 
-    def _load_unlocked(self) -> list[DownloadRecord]:
+    def _load_unlocked(self, *, strict: bool = False) -> list[DownloadRecord]:
         payload: object = None
         for candidate in (self.path, self.backup_path):
             if not candidate.exists():
@@ -288,6 +322,9 @@ class DownloadHistoryStore:
                 continue
             if isinstance(payload, dict) and isinstance(payload.get("records"), list):
                 break
+        else:
+            if strict:
+                raise OSError("旧版任务记录和备份均无法读取，请检查或修复后重新启动。")
         records = payload.get("records", []) if isinstance(payload, dict) else []
         if not isinstance(records, list):
             records = []
@@ -301,6 +338,8 @@ class DownloadHistoryStore:
                 continue
             if record.record_id:
                 result.append(record)
+        if strict and len(result) != len(records):
+            raise OSError("旧版任务记录不完整，未执行导入。请检查原文件后重新启动。")
         return self._retained_records(result)
 
     def _retained_records(self, records: Iterable[DownloadRecord]) -> list[DownloadRecord]:
@@ -315,9 +354,9 @@ class DownloadHistoryStore:
             retained.append(record)
         return retained
 
-    def load(self) -> list[DownloadRecord]:
+    def load(self, *, strict: bool = False) -> list[DownloadRecord]:
         with self._transaction():
-            return self._load_unlocked()
+            return self._load_unlocked(strict=strict)
 
     @contextmanager
     def _transaction(self):
@@ -2072,6 +2111,8 @@ def classify_error(error: object) -> UserFacingError:
 
     detail = redact_sensitive_text(str(error))
     lowered = detail.lower()
+    if "保存位置已有同名文件" in detail:
+        return UserFacingError("output_conflict", "同名文件已存在", "已保留原文件和下载缓存。", "请检查原文件或另选保存位置。", False, detail)
     if "百度网盘连接器未安装" in detail:
         return UserFacingError(
             "missing_baidupan_connector",
@@ -2287,6 +2328,64 @@ def _manifest_key_reference(key: dict | None) -> dict | None:
     }
 
 
+def _publish_new_file(staged: Path, target: Path) -> None:
+    """Publish a complete sibling file without replacing one created during the transfer."""
+    try:
+        if os.name == "nt":
+            staged.rename(target)
+        else:
+            os.link(staged, target)
+            staged.unlink()
+    except FileExistsError as exc:
+        raise HlsError("保存位置已有同名文件，未覆盖。请检查文件或另选保存位置。") from exc
+
+
+def save_hls_subtitles(
+    output: Path, tracks: tuple[SubtitleTrack, ...], headers: dict[str, str],
+    stop: threading.Event, callback: EventCallback | None = None,
+) -> tuple[str, ...]:
+    """Publish VTT sidecars independently and return the languages still outstanding."""
+    pending = {track.language for track in tracks}
+    for track in tracks:
+        if stop.is_set():
+            break
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,35}", track.language):
+            continue
+        target = output.with_suffix(f".{track.language}.vtt")
+        staging = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.part")
+        try:
+            if target.exists():
+                with target.open("rb") as existing:
+                    if re.match(rb"(?:\xef\xbb\xbf)?WEBVTT(?:[ \t\r\n]|$)", existing.read(16)):
+                        pending.discard(track.language)
+                        continue
+                raise HlsError("已有同名字幕格式不正确，未覆盖")
+            if not track.url:
+                raise HlsError("未找到对应语言的字幕")
+            with _http_session().get(track.url, headers=headers, stream=True, timeout=(10, 15)) as response:
+                response.raise_for_status()
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    data.extend(chunk)
+                    if stop.is_set() or len(data) > 8 * 1024 * 1024:
+                        raise HlsError("字幕下载已停止或字幕过大")
+            if not re.match(rb"(?:\xef\xbb\xbf)?WEBVTT(?:[ \t\r\n]|$)", data):
+                raise HlsError("服务器没有返回 WebVTT 字幕")
+            if staging.write_bytes(data) != len(data):
+                raise HlsError("字幕没有完整写入")
+            _publish_new_file(staging, target)
+            pending.discard(track.language)
+            _emit(callback, "log", message=f"已保存字幕：{target.name}")
+        except (OSError, requests.RequestException, HlsError) as exc:
+            _emit(callback, "log", level="warning", message=f"视频已保存，字幕未完成：{redact_sensitive_text(str(exc))}")
+        finally:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return tuple(sorted(pending))
+
+
 class DownloadJob:
     def __init__(
         self,
@@ -2300,6 +2399,8 @@ class DownloadJob:
         resume_key: str = "",
         source_page: str = "",
         subtitles: tuple[SubtitleTrack, ...] = (),
+        *,
+        overwrite_existing: bool = False,
     ) -> None:
         """Prepare an HLS job and adopt resumable data for the same stable media/output identity. @codex-comment"""
 
@@ -2325,6 +2426,7 @@ class DownloadJob:
         self.refresh_generation = 0
         self.refresh_needed = False
         self.subtitles = subtitles
+        self.overwrite_existing = overwrite_existing
         self.bytes_done = 0
         self.resume_key = resume_key or redact_url(playlist.url)
         self.cache_dir = self._cache_root()
@@ -2388,8 +2490,11 @@ class DownloadJob:
                 return
 
             self.combine(require_all=True)
-            self._save_subtitles()
-            _emit(self.callback, "completed", output=str(self.output_path))
+            if self.subtitles:
+                _emit(self.callback, "subtitles_started", output=str(self.output_path),
+                      pending_subtitles=tuple(track.language for track in self.subtitles))
+            missing = save_hls_subtitles(self.output_path, self.subtitles, self.headers, self.stop_event, self.callback)
+            _emit(self.callback, "completed", output=str(self.output_path), pending_subtitles=missing)
         except Exception as exc:
             _emit(self.callback, "fatal", message=str(exc))
 
@@ -2444,7 +2549,10 @@ class DownloadJob:
                 bytes_written = output.tell()
             if bytes_written <= 0:
                 raise HlsError("导出的媒体文件为空，已拒绝发布")
-            temp_output.replace(target)
+            if require_all and not self.overwrite_existing:
+                _publish_new_file(temp_output, target)
+            else:
+                temp_output.replace(target)
         finally:
             temp_output.unlink(missing_ok=True)
         _emit(self.callback, "combined", output=str(target), partial=not require_all)
@@ -2551,40 +2659,6 @@ class DownloadJob:
             part_path.replace(final_path)
         with self.lock:
             self.bytes_done += final_path.stat().st_size
-
-    def _save_subtitles(self) -> None:
-        for track in self.subtitles:
-            if not track.url or not re.fullmatch(r"[a-zA-Z0-9-]{1,35}", track.language):
-                continue
-            target = self.output_path.with_suffix(f".{track.language}.vtt")
-            staging = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.part")
-            try:
-                if target.exists():
-                    continue
-                with _http_session().get(track.url, headers=self.headers, stream=True, timeout=(10, 15)) as response:
-                    response.raise_for_status()
-                    data = bytearray()
-                    for chunk in response.iter_content(chunk_size=64 * 1024):
-                        data.extend(chunk)
-                        if self.stop_event.is_set() or len(data) > 8 * 1024 * 1024:
-                            raise HlsError("字幕下载已停止或字幕过大")
-                if not re.match(rb"(?:\xef\xbb\xbf)?WEBVTT(?:[ \t\r\n]|$)", data):
-                    raise HlsError("服务器没有返回 WebVTT 字幕")
-                if staging.write_bytes(data) != len(data):
-                    raise HlsError("字幕没有完整写入")
-                # Exclusive publication keeps an already saved subtitle intact.
-                if os.name == "nt":
-                    staging.rename(target)
-                else:
-                    os.link(staging, target)
-                _emit(self.callback, "log", message=f"已保存字幕：{target.name}")
-            except (OSError, requests.RequestException, HlsError) as exc:
-                _emit(self.callback, "log", level="warning", message=f"视频已保存，字幕未完成：{redact_sensitive_text(str(exc))}")
-            finally:
-                try:
-                    staging.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     def _compatible_manifest(self, manifest: dict) -> bool:
         url, rows = manifest.get("playlist_url"), manifest.get("segments")
@@ -3246,7 +3320,7 @@ class DirectDownloadJob:
                 self._download_attempt(resume_path)
                 if self.stop_event.is_set():
                     return
-                resume_path.replace(self.output_path)
+                _publish_new_file(resume_path, self.output_path)
                 self._metadata_path().unlink(missing_ok=True)
                 self._remove_empty_resume_dirs()
                 return

@@ -7,6 +7,13 @@ on:
       - "packaging/**"
       - "tools/**"
       - "m3u8_*.py"
+      - "download_*.py"
+      - "desktop_ui.py"
+      - "tests/**"
+      - "README.md"
+      - "RELEASE_NOTES.md"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_NOTICES.md"
       - "share_code_store.py"
       - "requirements*.txt"
       - "*.spec"
@@ -25,19 +32,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - id: plan
+        run: python3 tools/release_plan.py >> "$GITHUB_OUTPUT"
+
   native-build:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2022
-            platform: windows-x64
-          - runner: ubuntu-22.04
-            platform: linux-amd64
-          - runner: macos-15
-            platform: macos-arm64
-          - runner: macos-15-intel
-            platform: macos-x86_64
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     environment: ${{ github.ref_type == 'tag' && startsWith(matrix.platform, 'macos-') && 'desktop-signing' || 'desktop-preview' }}
     timeout-minutes: 60
@@ -77,7 +88,7 @@ jobs:
           sudo apt-get install -y xvfb xauth xdg-utils fonts-noto-cjk libxft2
 
       - name: Lint release source
-        run: python -m ruff check m3u8_core.py m3u8_desktop_app.py share_code_store.py browser_companion.py browser_native_host.py tools/verify_release_package.py tools/package_desktop.py tests
+        run: python -m ruff check m3u8_core.py m3u8_desktop_app.py desktop_ui.py download_queue.py download_store.py share_code_store.py browser_companion.py browser_native_host.py tools/verify_release_package.py tools/package_desktop.py tools/release_plan.py tests
 
       - name: Test on Windows or macOS
         if: runner.os != 'Linux'
@@ -210,14 +221,12 @@ jobs:
           path: release
           merge-multiple: true
       - name: Verify exact bundle inventory and hash it
-        working-directory: release
         run: |
           set -euo pipefail
-          prefix="UniversalVideoDownloader-$GITHUB_REF_NAME"
-          files=("$prefix-windows-x64.zip" "$prefix-windows-x64-setup.exe" "$prefix-linux-amd64.deb" "$prefix-macos-arm64.dmg" "$prefix-macos-x86_64.dmg")
-          test "$(find . -type f | wc -l)" -eq "${#files[@]}"
-          sha256sum -- "${files[@]}" > "SHA256SUMS-$GITHUB_REF_NAME.txt"
-      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+          python3 tools/release_plan.py --verify release
+          cd release
+          sha256sum --check --strict "SHA256SUMS-$GITHUB_REF_NAME.txt"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
       - name: Publish complete release

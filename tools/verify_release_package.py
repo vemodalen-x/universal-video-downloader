@@ -70,7 +70,7 @@ FORBIDDEN_ENTRY = re.compile(
     r"(?:places|formhistory|permissions)\.sqlite(?:-(?:journal|wal|shm))?$|logins\.json$|key[0-9]\.db$|"
     r"(?:cookies?|history|local state)(?:(?:-(?:journal|wal|shm))|(?:\.(?:sqlite|txt|json)(?:-(?:journal|wal|shm))?))?$|"
     r"cookies?(?:\.(?:sqlite|txt|json)(?:[.-].*)?|$)|"
-    r"history(?:\.(?:sqlite|json)(?:[.-].*)?|$)|local state$|"
+    r"history(?:\.(?:sqlite3?|json)(?:[.-].*)?|$)|local state$|"
     r"download_history(?:/|$)|.*\.(?:part|log)$)"
 )
 SECRET_MARKER = re.compile(
@@ -133,6 +133,7 @@ PACKAGE_APPROVED_IMAGES = frozenset(
     {
         "browser-extension/icon.png",
         "_internal/assets/app_brand_v2_40.png",
+        "_internal/assets/desktop_ui.png",
         "_internal/assets/app_icon_v2.ico",
         "_internal/assets/app_icon_v2_64.png",
     }
@@ -141,6 +142,7 @@ SOURCE_APPROVED_IMAGES = frozenset(
     {
         "assets/app_brand_v2.png",
         "assets/app_brand_v2_40.png",
+        "assets/desktop_ui.png",
         "assets/app_brand_v2_source.png",
         "assets/app_icon.ico",
         "assets/app_icon.png",
@@ -490,6 +492,8 @@ def scan_source_tree(root: Path, tracked_files: Iterable[str] | None = None) -> 
         path = root / relative_name
         if not path.is_file():
             continue
+        if re.fullmatch(r"history\.(?:sqlite3?|json)(?:[.-].*)?", path.name, re.I):
+            raise PackageScanError(f"Source contains local task history: {normalized}")
         if _is_unapproved_image(normalized, SOURCE_APPROVED_IMAGES):
             unapproved_images.append(normalized)
         payload = path.read_bytes()
@@ -526,7 +530,8 @@ def scan_native_bundle(root: Path, *, allow_applications_link: bool = False) -> 
                 violations.append(name)
             continue
         if Path(name).suffix.lower() in IMAGE_SUFFIXES:
-            if path.name not in {"universal-video-downloader.png", "app_icon_v2.ico", "app_brand_v2_40.png", "app_icon_v2_64.png"} and not any(
+            ui_sheet = ("/" + name).endswith(("/_internal/assets/desktop_ui.png", "/Contents/Resources/assets/desktop_ui.png"))
+            if not ui_sheet and path.name not in {"universal-video-downloader.png", "app_icon_v2.ico", "app_brand_v2_40.png", "app_icon_v2_64.png"} and not any(
                 segment in name for segment in ("/_tk_data/images/", "/tk8.6/images/", "/Tk.framework/")
             ):
                 violations.append(name)

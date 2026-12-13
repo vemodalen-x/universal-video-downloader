@@ -10,6 +10,7 @@ version_info = Path('assets/version_info.txt')
 version = re.search(r"ProductVersion', u'(\d+\.\d+\.\d+)'", version_info.read_text(encoding='utf-8'))[1]
 windows = sys.platform == 'win32'
 datas = [('assets/app_icon_v2.ico', 'assets'), ('assets/app_brand_v2_40.png', 'assets'), ('assets/app_icon_v2_64.png', 'assets')]
+datas += [('assets/desktop_ui.png', 'assets'), ('assets/LUCIDE-LICENSE.txt', 'assets')]
 binaries = []
 hiddenimports = []
 EXCLUDED_DATA_SUFFIXES = ('.py', '.pyc', '.dist-info/delvewheel')

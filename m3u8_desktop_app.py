@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -10,6 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -20,17 +20,23 @@ from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
 from browser_companion import BrowserCandidate, BrowserCompanionError, BrowserInbox
+from download_queue import (
+    HISTORY_RETRY_STATES, RecoveryResolver, SerialQueue, WorkItem, recovery_plan,
+    _candidate_media_key, _history_retry_candidate_index, _history_retry_source_available, _history_source_url,
+)
+from download_store import TaskStore
+from desktop_ui import ACTIVE, BLUE, FILTERS, INK, LINE, MUTED, RAIL, PageStack, TaskList, Theme, tooltip
 from share_code_store import ShareCodeStore
 from m3u8_core import (
     BaiduPanDownloadJob,
     CoalescingEventBuffer,
     DirectDownloadJob,
-    DownloadHistoryStore,
     DownloadJob,
     DownloadPreferences,
     DownloadRecord,
     EventCallback,
     HlsError,
+    SubtitleTrack,
     UserFacingError,
     VideoCandidate,
     YouTubeDownloadJob,
@@ -41,14 +47,13 @@ from m3u8_core import (
     ffmpeg_capability,
     find_baidupcs_executable,
     javrate_stream_identity,
-    legacy_hls_playlist_url,
     load_best_media_playlist,
     make_headers,
-    media_identity_url,
     redact_url,
     redact_sensitive_text,
     refresh_pikpak_candidate,
     sanitize_file_name,
+    save_hls_subtitles,
 )
 
 
@@ -60,7 +65,6 @@ MAX_SEGMENT_BLOCKS = 160
 MAX_LOG_LINES = 2000
 BATCH_ITEM_MAX_ATTEMPTS = 3
 BATCH_ITEM_RETRY_BACKOFF_SECONDS = 1.5
-HISTORY_RETRY_STATES = frozenset({"queued", "failed", "stopped", "interrupted"})
 INVALID_SHARE_CODE_ERRORS = frozenset({"pikpak_code_invalid", "baidupan_code_invalid"})
 SHARE_CODE_ERRORS = INVALID_SHARE_CODE_ERRORS | {"pikpak_code_required", "baidupan_code_required"}
 
@@ -106,10 +110,14 @@ class _QueueJobFactory:
             track for track in candidate.subtitles
             if track.url and ("all" in languages or track.language in languages)
         )
+        if "all" not in languages:
+            available = {track.language for track in tracks}
+            tracks += tuple(SubtitleTrack(lang) for lang in languages if lang not in available)
         return DownloadJob(
             playlist=load_best_media_playlist(candidate.url, headers=headers), output_path=output,
             headers=headers, concurrency=self.concurrency, keep_cache=self.keep_cache, callback=callback,
             resume_key=_candidate_media_key(candidate), source_page=candidate.source_url, subtitles=tracks,
+            overwrite_existing=self.overwrite_existing,
         )
 
     def _refresh_pikpak_url(self, candidate: VideoCandidate, callback: EventCallback) -> str:
@@ -128,7 +136,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def __init__(self, *, data_dir: Path | None = None) -> None:
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("1220x840")
+        self.geometry("1180x780")
         self.minsize(1040, 720)
         self._apply_window_icon()
 
@@ -142,7 +150,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.current_candidate: VideoCandidate | None = None
         self.current_record_id = ""
         self.pending_history_retry: DownloadRecord | None = None
-        self.history_retry_record_id = ""
         self.download_thread: threading.Thread | None = None
         self.partial_export_job: DownloadJob | None = None
         self.queue_stop_event = threading.Event()
@@ -168,7 +175,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._queue_source = ""
         self._queue_requires_code = False
 
-        self.history_store = DownloadHistoryStore(default_history_path() if data_dir is None else data_dir / "history.json")
+        self._recovering = False
+        self.history_store = TaskStore(default_history_path() if data_dir is None else data_dir / "history.json")
         self.share_code_store = ShareCodeStore(self.history_store.path.parent / "share_codes")
         self.history_records = self._load_history()
         self.last_history_write = 0.0
@@ -222,22 +230,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind_all("<Control-l>", self._focus_url)
         self.bind_all("<Control-Return>", self._shortcut_analyze)
-        self.after(UI_REFRESH_INTERVAL_MS, self._drain_events)
+        self._events_timer = self.after(UI_REFRESH_INTERVAL_MS, self._poll_download_events)
+        self._inbox_timer = None
         if self.browser_inbox is not None:
-            self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
+            self._inbox_timer = self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
 
     def _load_history(self) -> list[DownloadRecord]:
-        records = self.history_store.load()
-        changed = False
-        restored: list[DownloadRecord] = []
-        for record in records:
-            if record.status in {"queued", "preparing", "downloading", "paused"}:
-                record = replace(record, status="interrupted", updated_at=time.time())
-                changed = True
-            restored.append(record)
-        if changed:
-            self.history_store.save(restored)
-        return restored
+        return self.history_store.interrupted()
 
     def _apply_window_icon(self) -> None:
         icon_path = _resource_path("assets/app_icon_v2.ico")
@@ -248,144 +247,158 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 pass
 
     def _configure_style(self) -> None:
-        self.configure(bg="#F3F4F6")
-        style = ttk.Style(self)
-        style.theme_use("clam")
-
-        style.configure(".", font=("Microsoft YaHei UI", 10))
-        style.configure("App.TFrame", background="#F3F4F6")
-        style.configure("Surface.TFrame", background="#FFFFFF")
-        style.configure("Header.TFrame", background="#111827")
-        style.configure("HeaderTitle.TLabel", background="#111827", foreground="#FFFFFF", font=("Microsoft YaHei UI", 16, "bold"))
-        style.configure("HeaderText.TLabel", background="#111827", foreground="#AEB8C8", font=("Microsoft YaHei UI", 9))
-        style.configure("Section.TLabel", background="#FFFFFF", foreground="#15171A", font=("Microsoft YaHei UI", 11, "bold"))
-        style.configure("Body.TLabel", background="#FFFFFF", foreground="#24262A", font=("Microsoft YaHei UI", 10))
-        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#6B7280", font=("Microsoft YaHei UI", 9))
-        style.configure("PageTitle.TLabel", background="#F3F4F6", foreground="#15171A", font=("Microsoft YaHei UI", 16, "bold"))
-        style.configure("PageText.TLabel", background="#F3F4F6", foreground="#667085", font=("Microsoft YaHei UI", 9))
-        style.configure("Badge.TLabel", background="#223047", foreground="#DCE7F7", font=("Microsoft YaHei UI", 8), padding=(9, 4))
-        style.configure("Status.TLabel", background="#1D2939", foreground="#D6E4FF", font=("Microsoft YaHei UI", 9, "bold"), padding=(10, 5))
-        style.configure("Eyebrow.TLabel", background="#FFFFFF", foreground="#1677FF", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("Count.TLabel", background="#FFFFFF", foreground="#667085", font=("Microsoft YaHei UI", 9))
-
-        style.configure(
-            "TEntry",
-            fieldbackground="#FFFFFF",
-            foreground="#17191C",
-            bordercolor="#D5D9E0",
-            lightcolor="#D5D9E0",
-            darkcolor="#D5D9E0",
-            padding=(10, 5),
-        )
-        style.map("TEntry", bordercolor=[("focus", "#1677FF")])
-        style.configure(
-            "TSpinbox",
-            fieldbackground="#FFFFFF",
-            foreground="#17191C",
-            bordercolor="#D5D9E0",
-            lightcolor="#D5D9E0",
-            darkcolor="#D5D9E0",
-            padding=(8, 6),
-        )
-        style.configure("TCheckbutton", background="#FFFFFF", foreground="#24262A", font=("Microsoft YaHei UI", 9))
-        style.configure("TButton", padding=(13, 8), background="#FFFFFF", foreground="#24262A", borderwidth=1, relief="flat")
-        style.map("TButton", background=[("active", "#F3F5F8"), ("disabled", "#F5F6F8")], foreground=[("disabled", "#A5ABB4")])
-        style.configure("Primary.TButton", padding=(16, 9), background="#1677FF", foreground="#FFFFFF", borderwidth=0, relief="flat")
-        style.map("Primary.TButton", background=[("active", "#0F68E0"), ("disabled", "#AFCFFF")], foreground=[("disabled", "#FFFFFF")])
-        style.configure("Danger.TButton", background="#E5484D", foreground="#FFFFFF", borderwidth=0)
-        style.map("Danger.TButton", background=[("active", "#CD3D42"), ("disabled", "#F0B8BA")], foreground=[("disabled", "#FFFFFF")])
-        style.configure("Link.TButton", padding=(4, 3), background="#FFFFFF", foreground="#1677FF", borderwidth=0)
-        style.map("Link.TButton", background=[("active", "#FFFFFF")], foreground=[("active", "#0F68E0")])
-        style.configure("Compact.TButton", padding=(8, 4), background="#FFFFFF", foreground="#24262A", borderwidth=1, relief="flat")
-        style.map("Compact.TButton", background=[("active", "#F3F5F8"), ("disabled", "#F5F6F8")], foreground=[("disabled", "#A5ABB4")])
-        style.configure("CompactDanger.TButton", padding=(8, 6), background="#E5484D", foreground="#FFFFFF", borderwidth=0)
-        style.map("CompactDanger.TButton", background=[("active", "#CD3D42"), ("disabled", "#F0B8BA")], foreground=[("disabled", "#FFFFFF")])
-
-        style.configure("TNotebook", background="#F3F4F6", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(18, 6), background="#E6E9EE", foreground="#5F6672", borderwidth=0)
-        style.map("TNotebook.Tab", background=[("selected", "#FFFFFF")], foreground=[("selected", "#17191C")])
-        style.configure("Treeview", rowheight=36, background="#FFFFFF", fieldbackground="#FFFFFF", foreground="#25272B", borderwidth=0)
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"), background="#F5F6F8", foreground="#687080", relief="flat")
-        style.map("Treeview", background=[("selected", "#E7F1FF")], foreground=[("selected", "#15171A")])
-        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-        style.configure("Horizontal.TProgressbar", background="#1677FF", troughcolor="#E7EAF0", bordercolor="#E7EAF0", lightcolor="#1677FF", darkcolor="#1677FF")
+        self.configure(bg="white")
+        self.theme = Theme(self, _resource_path("assets/desktop_ui.png"))
 
     def _build_ui(self) -> None:
-        header = ttk.Frame(self, style="Header.TFrame", padding=(22, 8))
-        header.pack(fill=tk.X)
-
-        self.logo_image = None
-        logo_path = _resource_path("assets/app_brand_v2_40.png")
-        if logo_path.exists():
-            try:
-                self.logo_image = tk.PhotoImage(file=str(logo_path))
-                ttk.Label(header, image=self.logo_image, background="#111827").pack(side=tk.LEFT, padx=(0, 13))
-            except tk.TclError:
-                self.logo_image = None
-
-        title_box = ttk.Frame(header, style="Header.TFrame")
-        title_box.pack(side=tk.LEFT)
-        ttk.Label(title_box, text=APP_TITLE, style="HeaderTitle.TLabel").pack(anchor=tk.W)
-        ttk.Label(title_box, text="媒体发现、断点续传与本地任务管理", style="HeaderText.TLabel").pack(anchor=tk.W, pady=(2, 0))
-
-        self.status_badge = ttk.Label(header, textvariable=self.status_var, style="Status.TLabel")
-        self.status_badge.pack(side=tk.RIGHT, padx=(8, 0))
-        capability_text = "FFmpeg 已就绪" if shutil.which("ffmpeg") else "FFmpeg 未检测到"
-        ttk.Label(header, text=capability_text, style="Badge.TLabel").pack(side=tk.RIGHT, padx=(8, 0))
-        ttk.Label(header, text="HLS  /  HTTP  /  yt-dlp", style="Badge.TLabel").pack(side=tk.RIGHT)
-
-        shell = ttk.Frame(self, style="App.TFrame", padding=(18, 8, 18, 10))
-        shell.pack(fill=tk.BOTH, expand=True)
-        self.main_notebook = ttk.Notebook(shell)
-        self.main_notebook.pack(fill=tk.BOTH, expand=True)
-
-        self.download_tab = ttk.Frame(self.main_notebook, style="App.TFrame", padding=(0, 10, 0, 0))
-        self.history_tab = ttk.Frame(self.main_notebook, style="App.TFrame", padding=(0, 10, 0, 0))
-        self.main_notebook.add(self.download_tab, text="新建下载")
-        self.main_notebook.add(self.history_tab, text="任务记录")
-
+        """Mount persistent navigation, the three work views and shared transfer controls. @codex-comment"""
+        self.columnconfigure(2, weight=1)
+        self.rowconfigure(0, weight=1)
+        rail = ttk.Frame(self, style="Rail.TFrame", width=204)
+        rail.grid(row=0, column=0, sticky="nsew")
+        rail.grid_propagate(False)
+        rail.columnconfigure(0, weight=1)
+        rail.rowconfigure(3, weight=1)
+        tk.Frame(self, width=1, bg=LINE).grid(row=0, column=1, sticky="ns")
+        self.body = ttk.Frame(self)
+        self.body.grid(row=0, column=2, sticky="nsew")
+        self.body.columnconfigure(0, weight=1)
+        self.body.rowconfigure(0, weight=1)
+        self.main_notebook = PageStack(self.body, self.reduce_motion_var, self._page_changed)
+        self.main_notebook.grid(row=0, column=0, sticky="nsew")
+        self.download_tab = ttk.Frame(self.main_notebook, padding=(24, 22, 24, 18))
+        self.history_tab = ttk.Frame(self.main_notebook)
+        self.log_tab = ttk.Frame(self.main_notebook, padding=24)
+        self.logo_image = tk.PhotoImage(file=str(_resource_path("assets/app_brand_v2_40.png")))
+        tk.Label(rail, text="  下载中心", image=self.logo_image, compound="left", anchor="w",
+                 font=self.theme.face(18, True), bg=RAIL, fg=INK).grid(row=0, column=0, sticky="ew", padx=18, pady=(25, 28))
+        tk.Label(rail, text="资料库", bg=RAIL, fg=MUTED, font=self.theme.face(12, True)).grid(
+            row=1, column=0, sticky="w", padx=23, pady=(0, 7))
+        navigation = ttk.Frame(rail, style="Rail.TFrame")
+        navigation.grid(row=2, column=0, sticky="ew", padx=11)
+        self.nav = {}
+        for key, title, icon in FILTERS:
+            command = partial(self._show_tasks, key)
+            btn = ttk.Button(navigation, text=title, style="Rail.TButton", image=self.theme.icon(icon), command=command)
+            btn.pack(fill="x", pady=2)
+            count = tk.Label(btn, bg=RAIL, fg=MUTED, font=self.theme.face(12), borderwidth=0, padx=2)
+            count.place(relx=1, x=-12, rely=0.5, anchor="e")
+            count.bind("<Button-1>", lambda _, fn=command: fn())
+            self.nav[key] = (btn, count, icon)
+        tools = ttk.Frame(rail, style="Rail.TFrame")
+        tools.grid(row=4, column=0, sticky="ew", padx=11, pady=(12, 15))
+        self.log_button = ttk.Button(tools, text="活动日志", image=self.theme.icon("scroll-text"),
+                                     style="Rail.TButton", command=lambda: self.main_notebook.select(self.log_tab))
+        self.log_button.pack(fill="x", pady=2)
+        ttk.Button(tools, text="下载目录", image=self.theme.icon("folder"), style="Rail.TButton",
+                   command=self._open_output_dir).pack(fill="x", pady=2)
+        ttk.Button(tools, text="下载设置", image=self.theme.icon("settings-2"), style="Rail.TButton",
+                   command=self._toggle_advanced).pack(fill="x", pady=2)
+        tk.Frame(tools, bg="#E0E3E8", height=1).pack(fill="x", padx=10, pady=12)
+        ready = bool(shutil.which("ffmpeg"))
+        tk.Label(tools, text=" FFmpeg 已就绪" if ready else " FFmpeg 未检测到", font=self.theme.face(12),
+                 image=self.theme.icon("circle-check" if ready else "circle-alert", "green" if ready else "amber"),
+                 compound="left", bg=RAIL, fg=MUTED).pack(anchor="w", padx=9)
         self._build_download_tab()
         self._build_history_tab()
+        self.main_notebook.select(self.history_tab)
+        self.bind_all("<Control-f>", self._focus_search)
+        self.bind_all("<Control-n>", self._focus_url)
+        if sys.platform == "darwin":
+            self.bind_all("<Command-f>", self._focus_search)
+            self.bind_all("<Command-n>", self._focus_url)
+
+    def _page_changed(self, page):
+        if page != self.download_tab and self.advanced_visible:
+            self._set_advanced_visible(False)
+        self._update_navigation()
+        if page == self.history_tab:
+            self.history_tree.focus_set()
+        elif page == self.log_tab:
+            self.log_text.focus_set()
+
+    def _update_navigation(self):
+        view = self.main_notebook.select()
+        for key, (btn, badge, icon) in self.nav.items():
+            active = view == self.history_tab and self.history_filter_var.get() == key
+            btn.configure(style="Selected.TButton" if active else "Rail.TButton",
+                          image=self.theme.icon(icon, "blue" if active else "ink"))
+            badge.configure(bg="#DFECFF" if active else RAIL, fg=BLUE if active else MUTED)
+        logging = view == self.log_tab
+        self.log_button.configure(style="Selected.TButton" if logging else "Rail.TButton",
+                                  image=self.theme.icon("scroll-text", "blue" if logging else "ink"))
+
+    def _show_tasks(self, key="全部状态", *, reset=False):
+        """Change scope without carrying a hidden selection into the next command. @codex-comment"""
+        changed = self.history_filter_var.get() != key
+        self.history_filter_var.set(key)
+        if reset:
+            self.history_search.delete(0, tk.END)
+            self._restore_history_placeholder()
+        if changed or reset:
+            self.history_tree.selection_set()
+            self.history_tree.scroll("moveto", 0)
+        self.main_notebook.select(self.history_tab)
+        self._refresh_history()
+        self.history_tree.focus_set()
+
+    def _focus_search(self, _event=None):
+        self.main_notebook.select(self.history_tab)
+        self._clear_history_placeholder()
+        self.history_search.focus_set()
+        self.history_search.selection_range(0, tk.END)
+        return "break"
+
+    def _paste_new(self):
+        self._focus_url()
+        self._paste_url()
 
     def _build_download_tab(self) -> None:
         tab = self.download_tab
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1, minsize=216)
-        tab.rowconfigure(2, weight=0, minsize=128)
-
-        source = ttk.Frame(tab, style="Surface.TFrame", padding=12)
+        tab.rowconfigure(1, weight=1)
+        source = ttk.Frame(tab, style="Surface.TFrame")
         source.grid(row=0, column=0, sticky=tk.EW)
         source.columnconfigure(0, weight=1)
 
         title_row = ttk.Frame(source, style="Surface.TFrame")
         title_row.grid(row=0, column=0, columnspan=4, sticky=tk.EW)
         title_row.columnconfigure(0, weight=1)
-        ttk.Label(title_row, text="添加媒体链接", style="Section.TLabel").grid(row=0, column=0, sticky=tk.W)
+        back = ttk.Button(title_row, image=self.theme.icon("chevron-left"), style="Icon.TButton",
+                          command=lambda: self.main_notebook.select(self.history_tab))
+        back.grid(row=0, column=0, sticky="w")
+        tooltip(back, "返回任务列表")
+        ttk.Label(title_row, text="新建下载", style="PageTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(42, 0))
         self.companion_button = ttk.Button(
             title_row,
-            text="连接浏览器",
+            text="连接浏览器", image=self.theme.icon("globe", "blue"),
             style="Link.TButton",
             command=self._start_browser_companion_setup,
         )
         self.companion_button.grid(row=0, column=1, sticky=tk.E, padx=(0, 14))
         if sys.platform != "win32":
             self.companion_button.grid_remove()
-        self.advanced_button = ttk.Button(title_row, text="高级选项", style="Link.TButton", command=self._toggle_advanced)
+        self.advanced_button = ttk.Button(title_row, text="高级选项", image=self.theme.icon("sliders-horizontal", "blue"),
+                                          style="Link.TButton", command=self._toggle_advanced)
         self.advanced_button.grid(row=0, column=2, sticky=tk.E)
 
+        ttk.Label(source, text="媒体链接", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(19, 0))
         self.url_entry = ttk.Entry(source, textvariable=self.url_var)
         self.url_entry.grid(row=2, column=0, sticky=tk.EW, pady=(12, 0), padx=(0, 8))
         self.url_entry.bind("<Return>", lambda _event: self._start_analyze())
         self.url_entry.bind("<Escape>", lambda _event: self._clear_url())
-        self.paste_button = ttk.Button(source, text="粘贴", width=5, command=self._paste_url)
-        self.paste_button.grid(row=2, column=1, pady=(12, 0), padx=(0, 8))
-        self.clear_button = ttk.Button(source, text="清空", width=5, style="Compact.TButton", command=self._clear_url)
-        self.clear_button.grid(row=2, column=2, pady=(12, 0), padx=(0, 8))
-        self.analyze_button = ttk.Button(source, text="解析媒体", style="Primary.TButton", command=self._start_analyze)
+        self.paste_button = ttk.Button(source, image=self.theme.icon("clipboard"), style="Icon.TButton", command=self._paste_url)
+        self.paste_button.grid(row=2, column=1, pady=(12, 0), padx=(0, 4))
+        tooltip(self.paste_button, "粘贴链接")
+        self.clear_button = ttk.Button(source, image=self.theme.icon("x"), style="Icon.TButton", command=self._clear_url)
+        self.clear_button.grid(row=2, column=2, pady=(12, 0), padx=(0, 12))
+        tooltip(self.clear_button, "清空链接")
+        self.analyze_button = ttk.Button(source, text="解析媒体", image=self.theme.icon("search", "white"),
+                                         style="Primary.TButton", command=self._start_analyze)
         self.analyze_button.grid(row=2, column=3, pady=(12, 0))
 
-        self.notice_frame = tk.Frame(source, bg="#E9F2FF", highlightthickness=0)
-        self.notice_frame.grid(row=3, column=0, columnspan=4, sticky=tk.EW, pady=(8, 0))
+        self.notice_frame = tk.Frame(self.body, bg="#E9F2FF", highlightthickness=0)
+        self.notice_frame.grid(row=1, column=0, sticky=tk.EW, padx=22, pady=(0, 12))
         self.notice_frame.columnconfigure(1, weight=1)
         self.notice_title = tk.Label(self.notice_frame, text="", bg="#E9F2FF", fg="#1559A6", font=("Microsoft YaHei UI", 9, "bold"), anchor=tk.W)
         self.notice_title.grid(row=0, column=0, sticky=tk.W, padx=(12, 8), pady=6)
@@ -393,72 +406,47 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.notice_text.grid(row=0, column=1, sticky=tk.EW, padx=(0, 12), pady=6)
         self.notice_text.configure(width=1)
         self.notice_frame.bind("<Configure>", lambda event: self.notice_text.configure(
-            wraplength=max(180, event.width - self.notice_title.winfo_reqwidth() - 40)
+            wraplength=max(180, event.width - self.notice_title.winfo_reqwidth() - 84)
         ))
+        self.dismiss_notice = ttk.Button(self.notice_frame, image=self.theme.icon("x"), style="Icon.TButton",
+                                         command=self._hide_notice)
+        self.dismiss_notice.grid(row=0, column=2, sticky="e")
+        tooltip(self.dismiss_notice, "关闭提示")
         self.notice_frame.grid_remove()
 
-        self.advanced_window = tk.Toplevel(self)
-        self.advanced_window.withdraw()
-        self.advanced_window.title("高级下载设置")
-        self.advanced_window.transient(self)
-        self.advanced_window.resizable(False, False)
-        self.advanced_window.protocol("WM_DELETE_WINDOW", self._toggle_advanced)
-        self.advanced_window.bind("<Escape>", lambda _event: self._toggle_advanced())
-        self.advanced_frame = ttk.Frame(self.advanced_window, style="Surface.TFrame", padding=18)
-        self.advanced_frame.pack(fill=tk.BOTH, expand=True)
-        self.advanced_frame.columnconfigure(1, weight=1)
-        ttk.Label(self.advanced_frame, text="Referer", style="Muted.TLabel").grid(row=0, column=0, sticky=tk.W, padx=(0, 8))
-        self.referer_entry = ttk.Entry(self.advanced_frame, textvariable=self.referer_var, width=30)
-        self.referer_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 16))
-        ttk.Label(self.advanced_frame, text="并发", style="Muted.TLabel").grid(row=0, column=2, sticky=tk.W, padx=(0, 8))
-        self.concurrency_entry = ttk.Spinbox(self.advanced_frame, from_=1, to=32, textvariable=self.concurrency_var, width=7)
-        self.concurrency_entry.grid(row=0, column=3, sticky=tk.W, padx=(0, 16))
-        self.keep_cache_check = ttk.Checkbutton(self.advanced_frame, text="保留续传缓存", variable=self.keep_cache_var)
-        self.keep_cache_check.grid(row=0, column=4, sticky=tk.W)
-        ttk.Label(self.advanced_frame, text="网盘提取码", style="Muted.TLabel").grid(
-            row=1, column=0, sticky=tk.W, padx=(0, 8), pady=(10, 0)
-        )
-        self.access_code_entry = ttk.Entry(self.advanced_frame, textvariable=self.access_code_var, show="*", width=20)
-        self.access_code_entry.grid(row=1, column=1, sticky=tk.W, padx=(0, 16), pady=(10, 0))
-        self.access_code_entry.bind("<Return>", self._shortcut_analyze)
-        self.remember_share_code_check = ttk.Checkbutton(
-            self.advanced_frame, text="记住提取码", variable=self.remember_share_code_var,
-        )
-        self.remember_share_code_check.grid(
-            row=1, column=2, columnspan=2, sticky=tk.W, pady=(10, 0)
-        )
-        self.baidupan_button = ttk.Button(
-            self.advanced_frame,
-            text="连接百度网盘",
-            command=self._start_baidupan_login,
-        )
-        self.baidupan_button.grid(row=1, column=4, sticky=tk.E, pady=(10, 0))
-        if sys.platform != "win32":
-            self.baidupan_button.grid_remove()
-        self.advanced_done_button = ttk.Button(self.advanced_frame, text="完成", command=self._toggle_advanced)
-        self.advanced_done_button.grid(row=2, column=4, sticky=tk.E, pady=(14, 0))
-        self.reduce_motion_check = ttk.Checkbutton(
-            self.advanced_frame, text="减少动效", variable=self.reduce_motion_var,
-            command=self._on_motion_preference_changed,
-        )
-        self.reduce_motion_check.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(10, 0))
-        self.forget_share_code_button = ttk.Button(
-            self.advanced_frame, text="忘记提取码", command=self._forget_share_code,
-        )
-        self.forget_share_code_button.grid(row=3, column=4, sticky=tk.E, pady=(10, 0))
-        self.advanced_error_var = tk.StringVar()
-        ttk.Label(self.advanced_frame, textvariable=self.advanced_error_var, style="Muted.TLabel", foreground="#B4232A", wraplength=420).grid(
-            row=2, column=0, columnspan=4, sticky=tk.W, pady=(14, 0)
-        )
+        self._build_settings()
 
-        workspace = ttk.Frame(tab, style="App.TFrame")
-        workspace.grid(row=1, column=0, sticky=tk.NSEW, pady=(10, 0))
+        self.defaults = defaults = ttk.Frame(tab, padding=(0, 26))
+        defaults.grid(row=1, column=0, sticky="new")
+        defaults.columnconfigure(1, weight=1)
+        tk.Frame(defaults, height=1, bg=LINE).grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 21))
+        ttk.Label(defaults, text="下载偏好", style="Section.TLabel").grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 20))
+        ttk.Label(defaults, text="保存位置", style="Body.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 34))
+        default_path = ttk.Entry(defaults, textvariable=self.output_dir_var)
+        default_path.grid(row=2, column=1, sticky="ew", pady=8)
+        choose_path = ttk.Button(defaults, image=self.theme.icon("folder-open"), text="选择", command=self._choose_output_dir)
+        choose_path.grid(row=2, column=2, padx=(12, 0))
+        ttk.Label(defaults, text="网盘提取码", style="Body.TLabel").grid(row=3, column=0, sticky="w")
+        code_row = ttk.Frame(defaults)
+        code_row.grid(row=3, column=1, sticky="w", pady=10)
+        code = ttk.Entry(code_row, textvariable=self.access_code_var, show="*", width=19)
+        code.pack(side="left")
+        code.bind("<Return>", self._shortcut_analyze)
+        self.inline_remember = ttk.Checkbutton(code_row, text="记住提取码", variable=self.remember_share_code_var)
+        if sys.platform == "win32":
+            self.inline_remember.pack(side="left", padx=18)
+        ttk.Label(defaults, text="断点续传", style="Body.TLabel").grid(row=4, column=0, sticky="w")
+        cache = ttk.Checkbutton(defaults, text="保留续传缓存", variable=self.keep_cache_var)
+        cache.grid(row=4, column=1, sticky="w", pady=12)
+
+        self.workspace = workspace = ttk.Frame(tab)
+        workspace.grid(row=1, column=0, sticky="nsew", pady=(18, 0))
         workspace.columnconfigure(0, weight=1)
-        workspace.columnconfigure(1, minsize=315)
+        workspace.columnconfigure(1, minsize=296)
         workspace.rowconfigure(0, weight=1)
-
-        candidates_frame = ttk.Frame(workspace, style="Surface.TFrame", padding=14)
-        candidates_frame.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 14))
+        workspace.grid_remove()
+        candidates_frame = ttk.Frame(workspace)
+        candidates_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 18))
         candidates_frame.columnconfigure(0, weight=1)
         candidates_frame.rowconfigure(3, weight=1)
 
@@ -484,7 +472,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
                                           values=("原始顺序", "标题升序", "标题降序"), state="readonly", width=10)
         self.candidate_sort.grid(row=0, column=2, padx=(8, 0))
         self.candidate_sort.bind("<<ComboboxSelected>>", lambda _event: self._apply_candidate_filter())
-        ttk.Label(candidates_frame, textvariable=self.selection_var, style="Muted.TLabel").grid(row=2, column=0, sticky=tk.W, pady=(5, 6))
+        ttk.Label(candidates_frame, textvariable=self.selection_var, style="Muted.TLabel", width=1).grid(
+            row=2, column=0, sticky="ew", pady=(10, 12))
 
         columns = ("title", "quality", "format", "duration", "origin")
         self.candidate_tree = ttk.Treeview(candidates_frame, columns=columns, show="headings", selectmode="extended", height=8)
@@ -501,6 +490,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         tree_scroll = ttk.Scrollbar(candidates_frame, orient=tk.VERTICAL, command=self.candidate_tree.yview)
         self.candidate_tree.configure(yscrollcommand=tree_scroll.set)
         self.candidate_tree.grid(row=3, column=0, sticky=tk.NSEW)
+        self.candidate_tree.bind("<Configure>", self._fit_candidate_columns)
         tree_scroll.grid(row=3, column=1, sticky=tk.NS)
         self.candidate_empty_label = ttk.Label(
             candidates_frame,
@@ -514,7 +504,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.candidate_tree.bind("<Control-a>", self._select_all_candidates)
         self.candidate_tree.bind("<Escape>", self._deselect_candidates)
 
-        action = ttk.Frame(workspace, style="Surface.TFrame", padding=8)
+        action = ttk.Frame(workspace, style="Surface.TFrame", padding=(16, 0, 0, 0))
+        tk.Frame(workspace, bg=LINE, width=1).grid(row=0, column=1, sticky="nsw")
         action.grid(row=0, column=1, sticky=tk.NSEW)
         action.columnconfigure(0, weight=1)
         action_heading = ttk.Frame(action, style="Surface.TFrame")
@@ -529,7 +520,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         ttk.Label(output_row, text="目录", style="Muted.TLabel", width=5).grid(row=0, column=0, sticky=tk.W)
         self.output_dir_entry = ttk.Entry(output_row, textvariable=self.output_dir_var)
         self.output_dir_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 7))
-        self.output_dir_button = ttk.Button(output_row, text="选择", command=self._choose_output_dir)
+        self.output_dir_button = ttk.Button(output_row, image=self.theme.icon("folder-open"), command=self._choose_output_dir)
+        tooltip(self.output_dir_button, "选择保存位置")
         self.output_dir_button.grid(row=0, column=2)
 
         file_row = ttk.Frame(action, style="Surface.TFrame")
@@ -578,57 +570,67 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
         ttk.Separator(action).grid(row=6, column=0, sticky=tk.EW, pady=4)
 
-        self.start_button = ttk.Button(action, text="开始下载", style="Primary.TButton", command=self._start_download, state=tk.DISABLED)
+        self.start_button = ttk.Button(action, text="开始下载", image=self.theme.icon("download", "white"),
+                                       style="Primary.TButton", command=self._start_download, state=tk.DISABLED)
         self.start_button.grid(row=7, column=0, sticky=tk.EW)
-        controls = ttk.Frame(action, style="Surface.TFrame")
-        controls.grid(row=8, column=0, sticky=tk.EW, pady=(4, 0))
-        controls.columnconfigure(0, weight=1)
-        controls.columnconfigure(1, weight=1)
-        controls.columnconfigure(2, weight=0)
-        self.task_controls = controls
-        self.pause_button = ttk.Button(controls, text="暂停", style="Compact.TButton", command=self._toggle_pause, state=tk.DISABLED)
-        self.pause_button.grid(row=0, column=0, sticky=tk.EW, padx=(0, 6))
-        self.stop_button = ttk.Button(controls, text="停止", style="CompactDanger.TButton", command=self._stop_download, state=tk.DISABLED)
-        self.stop_button.grid(row=0, column=1, sticky=tk.EW)
-        self.partial_button = ttk.Button(controls, text="合并部分", style="Compact.TButton", command=self._combine_partial, state=tk.DISABLED)
-        self.partial_button.grid(row=0, column=2, sticky=tk.EW, padx=(6, 0))
+        self.dock = ttk.Frame(self.body, padding=(24, 12, 24, 16))
+        self.dock.grid(row=2, column=0, sticky="ew")
+        self.dock.columnconfigure(0, weight=1)
+        tk.Frame(self.dock, bg=LINE, height=1).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        dock_title = ttk.Frame(self.dock)
+        dock_title.grid(row=1, column=0, sticky="ew")
+        dock_title.columnconfigure(1, weight=1)
+        self.status_badge = ttk.Label(dock_title, textvariable=self.status_var, style="Section.TLabel")
+        self.status_badge.grid(row=0, column=0, sticky="w")
+        self.active_name = ttk.Label(dock_title, style="Body.TLabel", width=1)
+        self.active_name.grid(row=0, column=1, sticky="ew", padx=12)
+        self.progress_detail_label = ttk.Label(self.dock, textvariable=self.progress_detail_var,
+                                               style="Muted.TLabel", width=1)
+        self.progress_detail_label.grid(row=2, column=0, sticky="ew", pady=(3, 0))
+        self.progress_detail_label.bind("<Configure>", lambda event: self.progress_detail_label.configure(
+            wraplength=max(170, event.width - 10)))
+        self.progress = ttk.Progressbar(self.dock, mode="determinate", maximum=100)
+        self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(13, 0))
+        self.task_controls = controls = ttk.Frame(self.dock)
+        controls.grid(row=1, column=1, rowspan=2, padx=(12, 0))
+        self.pause_button = ttk.Button(controls, text="暂停", image=self.theme.icon("pause"),
+                                       style="Compact.TButton", command=self._toggle_pause, state=tk.DISABLED)
+        self.pause_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.stop_button = ttk.Button(controls, text="停止", image=self.theme.icon("square", "red"),
+                                      style="CompactDanger.TButton", command=self._stop_download, state=tk.DISABLED)
+        self.stop_button.grid(row=0, column=1, sticky="ew")
+        self.partial_button = ttk.Button(controls, text="合并部分", style="Compact.TButton",
+                                         command=self._combine_partial, state=tk.DISABLED)
+        self.partial_button.grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        self.locate_button = ttk.Button(controls, image=self.theme.icon("list-checks"), style="Icon.TButton",
+                                        command=self._locate_current)
+        self.locate_button.grid(row=0, column=3, padx=(5, 0))
+        tooltip(self.locate_button, "定位当前任务")
         self.partial_button.grid_remove()
+        self.dock.grid_remove()
 
-        activity = ttk.Notebook(tab, height=96)
-        activity.grid(row=2, column=0, sticky=tk.NSEW, pady=(10, 0))
-        progress_tab = ttk.Frame(activity, style="Surface.TFrame", padding=8)
-        log_tab = ttk.Frame(activity, style="Surface.TFrame", padding=12)
-        format_tab = ttk.Frame(activity, style="Surface.TFrame", padding=12)
-        activity.add(progress_tab, text="任务进度")
-        activity.add(format_tab, text="格式详情")
-        activity.add(log_tab, text="活动日志")
-
-        progress_tab.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(progress_tab, mode="determinate", maximum=100)
-        self.progress.grid(row=0, column=0, columnspan=2, sticky=tk.EW)
-        progress_actions = ttk.Frame(progress_tab, style="Surface.TFrame")
-        progress_actions.grid(row=1, column=0, columnspan=2, sticky=tk.EW, pady=(4, 0))
-        progress_actions.columnconfigure(0, weight=1)
-        self.progress_detail_label = ttk.Label(progress_actions, textvariable=self.progress_detail_var,
-                                               style="Muted.TLabel", width=1, wraplength=700)
-        self.progress_detail_label.grid(row=0, column=0, sticky=tk.EW)
-        self.retry_queue_button = ttk.Button(progress_tab, text="重试未完成", style="Compact.TButton",
+        log_tab = self.log_tab
+        ttk.Label(log_tab, text="活动日志", style="PageTitle.TLabel").grid(row=0, column=0, sticky="w")
+        self.retry_queue_button = ttk.Button(log_tab, text="重试未完成", style="Compact.TButton",
+                                             image=self.theme.icon("rotate-cw"),
                                              command=self._retry_unfinished_queue, state=tk.DISABLED)
-        self.retry_queue_button.grid(row=2, column=1, padx=(8, 0))
-        progress_actions.bind("<Configure>", lambda event: self.progress_detail_label.configure(
-            wraplength=max(180, event.width - 20)))
-        self.segment_canvas = tk.Canvas(progress_tab, height=34, bg="#FFFFFF", highlightthickness=0)
-        self.segment_canvas.grid(row=2, column=0, sticky=tk.EW, pady=(4, 0))
+        self.retry_queue_button.grid(row=0, column=1, sticky="e")
+        self.segment_canvas = tk.Canvas(log_tab, height=34, bg="white", highlightthickness=0)
+        self.segment_canvas.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(16, 8))
         self.segment_canvas.bind("<Configure>", lambda _event: self._redraw_segments())
-
         log_tab.columnconfigure(0, weight=1)
-        log_tab.rowconfigure(0, weight=1)
-        self.log_text = ScrolledText(log_tab, height=6, wrap=tk.WORD, borderwidth=0, font=("Cascadia Mono", 9))
-        self.log_text.grid(row=0, column=0, sticky=tk.NSEW)
-        self.log_text.configure(bg="#F7F8FA", fg="#30343B", insertbackground="#30343B", relief=tk.FLAT, padx=10, pady=9, state=tk.DISABLED)
+        log_tab.rowconfigure(2, weight=1)
+        self.log_text = ScrolledText(log_tab, width=1, height=6, wrap=tk.WORD, borderwidth=0, font=("Cascadia Mono", -14))
+        self.log_text.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        self.log_text.configure(bg="#F7F8FA", fg="#30343B", relief=tk.FLAT, padx=16, pady=14,
+                                spacing3=6, highlightthickness=0, state=tk.DISABLED)
 
+        self.format_tab = format_tab = ttk.Frame(tab)
+        format_tab.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        ttk.Label(format_tab, text="格式详情", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        format_tab.grid_remove()
         format_tab.columnconfigure(0, weight=1)
-        format_tab.rowconfigure(0, weight=1)
+        format_tab.rowconfigure(1, weight=1)
         format_columns = ("id", "resolution", "fps", "range", "video", "audio", "bitrate", "size", "protocol")
         self.format_tree = ttk.Treeview(format_tab, columns=format_columns, show="headings", height=4)
         format_headings = {
@@ -647,92 +649,190 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.format_tree.column(key, width=width, minwidth=45, stretch=key in {"video", "audio"})
         format_scroll = ttk.Scrollbar(format_tab, orient=tk.VERTICAL, command=self.format_tree.yview)
         self.format_tree.configure(yscrollcommand=format_scroll.set)
-        self.format_tree.grid(row=0, column=0, sticky=tk.NSEW)
-        format_scroll.grid(row=0, column=1, sticky=tk.NS)
+        self.format_tree.grid(row=1, column=0, sticky=tk.NSEW)
+        format_scroll.grid(row=1, column=1, sticky=tk.NS)
         self._input_controls = (
             self.url_entry, self.paste_button, self.clear_button, self.referer_entry,
             self.access_code_entry, self.concurrency_entry, self.keep_cache_check,
-            self.output_dir_entry, self.output_dir_button,
+            self.output_dir_entry, self.output_dir_button, default_path, choose_path, code, cache,
         )
+
+    def _build_settings(self):
+        """Group shared settings and source-specific secrets in a compact, keyboard-dismissable panel. @codex-comment"""
+        self.advanced_window = tk.Toplevel(self)
+        self.advanced_window.withdraw()
+        self.advanced_window.title("下载设置")
+        self.advanced_window.transient(self)
+        self.advanced_window.resizable(False, False)
+        self.advanced_window.protocol("WM_DELETE_WINDOW", self._toggle_advanced)
+        self.advanced_window.bind("<Escape>", lambda _event: self._toggle_advanced())
+        self.advanced_frame = panel = ttk.Frame(self.advanced_window, padding=(24, 20))
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(1, weight=1, minsize=190)
+        for label, index in (("连接与缓存", 0), ("网盘分享", 4), ("界面", 8)):
+            if index:
+                tk.Frame(panel, height=1, bg=LINE).grid(row=index - 1, column=0, columnspan=3, sticky="ew", pady=16)
+            ttk.Label(panel, text=label, style="Section.TLabel").grid(
+                row=index, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        for label, index in (("并发连接", 1), ("Referer", 2), ("提取码", 5)):
+            ttk.Label(panel, text=label, style="Body.TLabel").grid(row=index, column=0, sticky="w", padx=(0, 34))
+        self.concurrency_entry = ttk.Spinbox(panel, from_=1, to=32, textvariable=self.concurrency_var, width=7)
+        self.concurrency_entry.grid(row=1, column=1, sticky="w")
+        self.keep_cache_check = ttk.Checkbutton(panel, text="保留续传缓存", variable=self.keep_cache_var)
+        self.keep_cache_check.grid(row=1, column=2, sticky="w")
+        self.referer_entry = ttk.Entry(panel, textvariable=self.referer_var, width=38)
+        self.referer_entry.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(10, 0))
+        self.access_code_entry = ttk.Entry(panel, textvariable=self.access_code_var, show="*", width=18)
+        self.access_code_entry.grid(row=5, column=1, sticky="w")
+        self.access_code_entry.bind("<Return>", self._shortcut_analyze)
+        self.remember_share_code_check = ttk.Checkbutton(panel, text="记住提取码", variable=self.remember_share_code_var)
+        self.baidupan_button = ttk.Button(panel, text="连接百度网盘", command=self._start_baidupan_login)
+        self.forget_share_code_button = ttk.Button(panel, text="忘记提取码", command=self._forget_share_code)
+        if sys.platform == "win32":
+            self.remember_share_code_check.grid(row=5, column=2, sticky="w")
+            self.baidupan_button.grid(row=6, column=1, sticky="w", pady=(10, 0))
+            self.forget_share_code_button.grid(row=6, column=2, sticky="w", pady=(10, 0))
+        self.reduce_motion_check = ttk.Checkbutton(
+            panel, text="减少动效", variable=self.reduce_motion_var, command=self._on_motion_preference_changed,
+        )
+        self.reduce_motion_check.grid(row=9, column=0, columnspan=2, sticky="w")
+        self.advanced_done_button = ttk.Button(panel, text="完成", style="Primary.TButton", command=self._toggle_advanced)
+        self.advanced_done_button.grid(row=10, column=2, sticky="e", pady=(12, 0))
+        self.advanced_error_var = tk.StringVar()
+        ttk.Label(panel, textvariable=self.advanced_error_var, style="Muted.TLabel", foreground="#B4232A",
+                  wraplength=276).grid(row=10, column=0, columnspan=2, sticky="w", pady=(12, 0))
+
+    def _fit_candidate_columns(self, event):
+        columns = ["title", "quality", "format", "duration"]
+        if event.width >= 605:
+            columns.append("origin")
+        if tuple(self.candidate_tree["displaycolumns"]) != tuple(columns):
+            self.candidate_tree.configure(displaycolumns=columns)
 
     def _build_history_tab(self) -> None:
+        """Keep scope-wide controls separate from commands for the selected rows. @codex-comment"""
         tab = self.history_tab
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1)
-
-        toolbar = ttk.Frame(tab, style="Surface.TFrame", padding=16)
-        toolbar.grid(row=0, column=0, sticky=tk.EW)
+        tab.rowconfigure(2, weight=1)
+        toolbar = ttk.Frame(tab, padding=(26, 24, 26, 10))
+        toolbar.grid(row=0, column=0, sticky="ew")
         toolbar.columnconfigure(0, weight=1)
-        ttk.Label(toolbar, text="本地任务记录", style="Section.TLabel").grid(row=0, column=0, sticky=tk.W)
-        ttk.Label(toolbar, text="仅保存脱敏来源与本机输出信息", style="Muted.TLabel").grid(row=1, column=0, sticky=tk.W, pady=(3, 0))
-
-        self.history_search = ttk.Entry(toolbar, width=24)
-        self.history_search.insert(0, "搜索任务或来源")
-        self.history_search.configure(foreground="#98A2B3")
+        self.history_title = ttk.Label(toolbar, text="全部任务", style="PageTitle.TLabel")
+        self.history_title.grid(row=0, column=0, sticky="w")
+        toolbar.columnconfigure(2, minsize=116)
+        search = ttk.Frame(toolbar)
+        search.grid(row=0, column=1, padx=(12, 14))
+        self.history_query = tk.StringVar(self)
+        self.history_search = ttk.Entry(search, width=21, style="Search.TEntry", textvariable=self.history_query)
+        self.history_search.pack()
+        self._restore_history_placeholder()
         self.history_search.bind("<FocusIn>", self._clear_history_placeholder)
         self.history_search.bind("<FocusOut>", self._restore_history_placeholder)
-        self.history_search.bind("<KeyRelease>", lambda _event: self._refresh_history())
-        self.history_search.grid(row=0, column=1, padx=(12, 8))
-        self.history_filter = ttk.Combobox(
-            toolbar,
-            textvariable=self.history_filter_var,
-            values=("全部状态", "未完成", "排队中", "下载中", "已完成", "需重试", "已暂停", "已中断", "已停止"),
-            state="readonly",
-            width=9,
-        )
-        self.history_filter.bind("<<ComboboxSelected>>", lambda _event: self._refresh_history())
-        self.history_filter.grid(row=0, column=2, padx=(0, 8))
-        self.history_summary_label = ttk.Label(toolbar, textvariable=self.history_summary_var, style="Count.TLabel")
-        self.history_summary_label.grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=(12, 0), pady=(3, 0))
-        self.history_open_button = ttk.Button(toolbar, text="打开文件夹", command=self._open_history_output, state=tk.DISABLED)
-        self.history_open_button.grid(row=0, column=3, rowspan=2, padx=(8, 0))
-        self.history_retry_button = ttk.Button(
-            toolbar,
-            text="继续下载",
-            style="Primary.TButton",
-            command=self._retry_history,
-            state=tk.DISABLED,
-        )
-        self.history_retry_button.grid(row=0, column=4, rowspan=2, padx=(8, 0))
-        ttk.Button(toolbar, text="清除已完成", command=self._clear_completed_history).grid(row=0, column=5, rowspan=2, padx=(8, 0))
-
-        list_frame = ttk.Frame(tab, style="Surface.TFrame", padding=16)
-        list_frame.grid(row=1, column=0, sticky=tk.NSEW, pady=(14, 0))
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(0, weight=1)
-        columns = ("title", "type", "status", "progress", "size", "updated", "location")
-        self.history_tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="browse")
-        headings = {
-            "title": ("任务", 190),
-            "type": ("类型", 65),
-            "status": ("状态", 70),
-            "progress": ("进度", 60),
-            "size": ("已下载", 85),
-            "updated": ("更新时间", 125),
-            "location": ("保存位置", 260),
-        }
-        for key, (label, width) in headings.items():
-            self.history_tree.heading(key, text=label)
-            self.history_tree.column(key, width=width, minwidth=60, stretch=key in {"title", "location"})
-        scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.history_tree.yview)
+        self.history_query.trace_add("write", self._search_changed)
+        self.history_search.bind("<Escape>", self._reset_search)
+        self.history_search.bind("<Return>", lambda _: self.history_tree.focus_set())
+        self.new_button = ttk.Button(toolbar, text="新建下载", image=self.theme.icon("plus", "white"),
+                                     style="Primary.TButton", command=self._focus_url)
+        self.new_button.grid(row=0, column=2, sticky="ew")
+        actions = self.history_toolbar = ttk.Frame(tab, padding=(26, 0, 22, 7))
+        actions.grid(row=1, column=0, sticky="ew")
+        actions.columnconfigure(0, weight=1)
+        self.history_summary_label = ttk.Label(actions, textvariable=self.history_summary_var, style="Count.TLabel")
+        self.history_summary_label.grid(row=0, column=0, sticky="w")
+        self.filter_button = ttk.Button(actions, image=self.theme.icon("list-filter"), style="Icon.TButton",
+                                        command=self._show_status_menu)
+        self.filter_button.grid(row=0, column=2, padx=(0, 6))
+        tooltip(self.filter_button, "按任务状态筛选")
+        self.status_menu = tk.Menu(self.filter_button, tearoff=False)
+        for label in ("全部状态", "排队中", "准备中", "下载中", "已暂停", "已停止", "已中断", "需重试", "待补字幕", "已完成", "已跳过"):
+            self.status_menu.add_command(label=label, command=partial(self._show_tasks, label))
+        self.history_all_button = ttk.Button(actions, style="Link.TButton", image=self.theme.icon("play", "blue"),
+                                             command=self._retry_visible_history, state=tk.DISABLED)
+        self.history_all_button.grid(row=0, column=1, padx=(6, 10))
+        self.history_clear_button = ttk.Button(actions, image=self.theme.icon("trash-2"), style="Icon.TButton",
+                                               command=self._clear_completed_history)
+        self.history_clear_button.grid(row=0, column=3)
+        tooltip(self.history_clear_button, "清除已完成和已跳过的记录")
+        listing = ttk.Frame(tab)
+        listing.grid(row=2, column=0, sticky="nsew")
+        listing.columnconfigure(0, weight=1)
+        listing.rowconfigure(1, weight=1)
+        self.history_line = tk.Frame(listing, bg=LINE, height=1)
+        self.history_line.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.history_tree = TaskList(listing, self.theme, self._sync_history_actions, self._task_action,
+                                     _history_status_label, _history_type_label, _format_size)
+        self.history_tree.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(listing, orient="vertical", command=self.history_tree.scroll)
+        scroll.grid(row=1, column=1, sticky="ns")
         self.history_tree.configure(yscrollcommand=scroll.set)
-        self.history_tree.grid(row=0, column=0, sticky=tk.NSEW)
-        scroll.grid(row=0, column=1, sticky=tk.NS)
-        self.history_tree.bind("<Double-1>", lambda _event: self._open_history_output())
-        self.history_tree.bind("<Return>", lambda _event: self._retry_history())
-        self.history_tree.bind("<<TreeviewSelect>>", lambda _event: self._sync_history_actions())
-        self.history_detail_label = ttk.Label(list_frame, textvariable=self.history_detail_var, style="Muted.TLabel", width=1, wraplength=900)
-        self.history_detail_label.grid(row=1, column=0, columnspan=2, sticky=tk.EW, pady=(10, 0))
-        list_frame.bind("<Configure>", lambda event: self.history_detail_label.configure(wraplength=max(200, event.width - 32)))
-        for status, color in {
-            "downloading": "#1677FF",
-            "completed": "#18794E",
-            "failed": "#B4232A",
-            "paused": "#8A5A00",
-            "interrupted": "#8A5A00",
-            "stopped": "#667085",
-        }.items():
-            self.history_tree.tag_configure(status, foreground=color)
+
+        self.empty = ttk.Frame(listing)
+        self.empty_label = ttk.Label(self.empty, style="Empty.TLabel", compound="top", anchor="center")
+        self.empty_label.pack()
+        self.empty_action = ttk.Button(self.empty, command=self._paste_new, image=self.theme.icon("clipboard"))
+        self.empty_action.pack(pady=(22, 0))
+
+        self.selection_bar = inspector = ttk.Frame(tab, padding=(24, 0, 24, 14))
+        inspector.grid(row=3, column=0, sticky="ew")
+        inspector.columnconfigure(0, weight=1)
+        tk.Frame(inspector, bg=LINE, height=1).grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        self.history_detail_label = ttk.Label(inspector, textvariable=self.history_detail_var, style="Body.TLabel",
+                                              width=1, wraplength=480)
+        self.history_detail_label.grid(row=1, column=0, sticky="ew", padx=(0, 14))
+        self.history_detail_label.bind("<Configure>", lambda event: self.history_detail_label.configure(
+            wraplength=max(180, event.width - 8)))
+        self.location_var = tk.StringVar()
+        location = ttk.Entry(inspector, textvariable=self.location_var, state="readonly", width=1)
+        location.grid(row=2, column=0, sticky="ew", padx=(0, 14), pady=(5, 0))
+        self.location_entry = location
+        self.history_open_button = ttk.Button(inspector, text="打开文件夹", image=self.theme.icon("folder-open"),
+                                              command=self._open_history_output, state=tk.DISABLED)
+        self.history_open_button.grid(row=1, column=1, rowspan=2, padx=(0, 8))
+        self.history_retry_button = ttk.Button(inspector, text="继续下载", style="Primary.TButton",
+                                               image=self.theme.icon("play", "white"), command=self._retry_history,
+                                               state=tk.DISABLED)
+        self.history_retry_button.grid(row=1, column=2, rowspan=2)
+        self.selection_bar.grid_remove()
+
+    def _show_status_menu(self):
+        trigger = self.filter_button
+        self.status_menu.tk_popup(trigger.winfo_rootx(), trigger.winfo_rooty() + trigger.winfo_height())
+
+    def _locate_current(self):
+        if not self.current_record_id:
+            return
+        self._show_tasks(reset=True)
+        self.history_tree.selection_set(self.current_record_id)
+        self.history_tree.see(self.current_record_id)
+
+    def _task_action(self, action, row=None):
+        if action == "icon":
+            if self.is_downloading and self.current_record_id == row.record_id and not self.pause_button.instate(["disabled"]):
+                return ("play" if self._progress_paused else "pause", "blue")
+            if not (self.is_downloading or self.is_analyzing) and row.status in HISTORY_RETRY_STATES:
+                return ({"failed": "rotate-cw", "subtitle_pending": "captions"}.get(row.status, "play"), "blue")
+            return ("folder-open", "ink")
+        record = self._selected_history()
+        if record is None:
+            return
+        if len(self.history_tree.selection()) > 1:
+            if not self.history_retry_button.instate(["disabled"]):
+                self._retry_history()
+        elif action == "folder" or self._task_action("icon", record)[0] == "folder-open":
+            self._open_history_output()
+        elif self.is_downloading:
+            self._toggle_pause()
+        else:
+            self._retry_history()
+
+    def _search_changed(self, *_args):
+        self.history_tree.scroll("moveto", 0)
+        self._refresh_history()
+
+    def _reset_search(self, _event=None):
+        self.history_search.delete(0, tk.END)
+        self.history_tree.focus_set()
+        return "break"
 
     def _toggle_advanced(self) -> None:
         self._set_advanced_visible(not self.advanced_visible)
@@ -740,7 +840,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _set_advanced_visible(self, visible: bool) -> None:
         self.advanced_visible = visible
         if visible:
-            self.advanced_window.geometry(f"+{max(0, self.winfo_rootx() + 40)}+{max(0, self.winfo_rooty() + 100)}")
+            self.advanced_window.update_idletasks()
+            dx = max(0, (self.winfo_width() - self.advanced_window.winfo_reqwidth()) // 2)
+            dy = max(0, (self.winfo_height() - self.advanced_window.winfo_reqheight()) // 2)
+            self.advanced_window.geometry(f"+{max(0, self.winfo_rootx() + dx)}+{max(0, self.winfo_rooty() + dy)}")
             self.advanced_window.deiconify()
             self.advanced_window.lift()
         else:
@@ -761,7 +864,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._sync_share_code_controls()
         self.advanced_error_var.set("")
         self.pending_history_retry = None
-        self.history_retry_record_id = ""
         self.analyzed_url = ""
         if self.is_analyzing or self.is_downloading:
             return
@@ -813,7 +915,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self.is_analyzing or self.is_downloading:
             return "break"
         self.pending_history_retry = None
-        self.history_retry_record_id = ""
         self.url_var.set("")
         self.access_code_var.set("")
         self._clear_candidates()
@@ -824,13 +925,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
         return "break"
 
     def _focus_url(self, _event=None) -> str:
+        if self.is_downloading:
+            return "break"
+        self._hide_notice()
         self.main_notebook.select(self.download_tab)
         self.url_entry.focus_set()
         self.url_entry.selection_range(0, tk.END)
         return "break"
 
     def _shortcut_analyze(self, _event=None) -> str:
-        if not self.is_downloading and not self.is_analyzing:
+        if not self.is_downloading and not self.is_analyzing and self.main_notebook.select() == self.download_tab:
             self._start_analyze()
         return "break"
 
@@ -841,6 +945,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _restore_history_placeholder(self, _event=None) -> None:
         if not self.history_search.get().strip():
+            self.history_search.delete(0, tk.END)
             self.history_search.insert(0, "搜索任务或来源")
             self.history_search.configure(foreground="#98A2B3")
 
@@ -869,6 +974,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         enabled = not (self.is_downloading or self.is_analyzing) and self.share_code_store.supports(self.url_var.get())
         state = tk.NORMAL if enabled else tk.DISABLED
         self.remember_share_code_check.configure(state=state)
+        self.inline_remember.configure(state=state)
         self.forget_share_code_button.configure(state=state)
 
     def _forget_share_code(self) -> None:
@@ -942,7 +1048,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         except Exception as exc:
             self.event_buffer.put("analysis_error", {"error": exc})
 
-    def _start_download(self, *, retry_unfinished: bool = False) -> None:
+    def _start_download(self, *, retry_unfinished: bool = False, retry_id: str = "") -> None:
         """Deduplicate selected media, resolve existing-output policy, and start the serial queue. @codex-comment"""
 
         if self.is_analyzing or self.is_downloading:
@@ -956,7 +1062,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
         retry_entries = self._unfinished_queue_entries() if retry_unfinished else []
         selected_candidates = [item[0] for item in retry_entries] if retry_unfinished else self._selected_candidates()
         if not selected_candidates:
-            self.history_retry_record_id = ""
             self._show_notice("warning", "尚未选择媒体", "先解析链接，然后选择一个或多个媒体条目。")
             return
         candidates, repeated_selection_count = _deduplicate_candidates(selected_candidates)
@@ -973,7 +1078,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if not retry_unfinished:
                 output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            self.history_retry_record_id = ""
             self._show_error(classify_error(exc))
             return
         queue = [(candidate, path) for candidate, path, _record_id in retry_entries] if retry_unfinished else _plan_output_paths(
@@ -985,15 +1089,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
         queue, skipped_existing_count = _filter_duplicate_queue(queue, self.history_records)
 
         if not queue:
-            self.history_retry_record_id = ""
             total_skipped = repeated_selection_count + skipped_existing_count
             self._show_notice("info", "没有需要下载的项目", f"已跳过 {total_skipped} 个重复或已存在的视频。")
             self._log(f"重复检测已跳过 {total_skipped} 个条目")
             return
         share_source_url = self.url_var.get().strip()
         share_access_code = self._resolve_share_code(share_source_url)
+        keep_cache = self.keep_cache_var.get()
+        preferences = self._download_preferences()
         try:
-            self._persist_queue(queue)
+            self._persist_queue(queue, preferences, concurrency, keep_cache, retry_id=retry_id)
         except OSError as exc:
             self._show_error(classify_error(exc))
             return
@@ -1004,27 +1109,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("info", "已跳过重复视频", f"已跳过 {total_skipped} 项，其余 {len(queue)} 项将继续下载。")
             self._log(f"重复检测已跳过 {total_skipped} 个条目")
 
-        keep_cache = self.keep_cache_var.get()
-        preferences = self._download_preferences()
         referer_override = self.referer_var.get().strip()
 
-        self.current_candidate = None
-        self.current_record_id = ""
-        self.current_job = None
-        self.queue_total = len(queue)
-        self.queue_completed = 0
-        self.queue_failed = 0
-        self.queue_stop_event.clear()
-        self._progress_paused = False
-        self._reset_progress_estimator()
-        self._set_downloading_state(True)
-        self._draw_segments(0)
-        self._set_progress_value(0, animate=False)
-        self._set_progress_busy(True)
-        self.status_var.set("正在准备下载")
-        self.progress_detail_var.set(f"正在建立下载队列，共 {len(queue)} 项")
-        self._log(f"准备下载 {len(queue)} 个媒体条目")
-
+        self._recovering = False
+        self._begin_queue(len(queue))
         self.download_thread = threading.Thread(
             target=self._download_worker,
             args=(
@@ -1040,19 +1128,56 @@ class UniversalVideoDownloaderApp(tk.Tk):
         )
         self.download_thread.start()
 
-    def _persist_queue(self, queue: list[tuple[VideoCandidate, Path]]) -> None:
-        """Save every planned item before launching any worker, preserving retry IDs and paths."""
+    def _begin_queue(self, total: int) -> None:
+        self.current_candidate = None
+        self.current_record_id = ""
+        self.current_job = None
+        self.queue_total = total
+        self.queue_completed = 0
+        self.queue_failed = 0
+        self.queue_stop_event.clear()
+        self._progress_paused = False
+        self._reset_progress_estimator()
+        self.active_name.configure(text="")
+        self.locate_button.configure(state=tk.DISABLED)
+        if self.notice_title.cget("text") in {"解析完成", "播放列表解析完成", "继续下载"}:
+            self._hide_notice()
+        self._set_downloading_state(True)
+        self._show_tasks(reset=True)
+        self._draw_segments(0)
+        self._set_progress_value(0, animate=False)
+        self._set_progress_busy(True)
+        self.status_var.set("正在准备下载")
+        self.progress_detail_var.set(f"正在建立下载队列，共 {total} 项")
+        self._log(f"准备下载 {total} 个媒体条目")
+
+    def _persist_queue(
+        self, queue: list[tuple[VideoCandidate, Path]], preferences: DownloadPreferences | None = None,
+        concurrency: int = 8, keep_cache: bool = True, *, retry_id: str = "",
+    ) -> None:
+        """Record the complete batch and its ordering before the first network transfer."""
         reusable = {(_candidate_media_key(candidate), str(path)): record_id
                     for candidate, path, record_id in self._queue_entries}
+        previous = {row.record_id: row for row in self.history_records}
         records = []
         entries = []
         queued_at = time.time()
-        for candidate, path in queue:
+        batch_id = uuid.uuid4().hex
+        for index, (candidate, path) in enumerate(queue):
             key = (_candidate_media_key(candidate), str(path))
-            record_id = reusable.get(key) or (self.history_retry_record_id if len(queue) == 1 else "") or uuid.uuid4().hex
-            records.append(replace(self._make_history_record(candidate, path, record_id, "queued"), updated_at=queued_at))
+            record_id = (retry_id if len(queue) == 1 else "") or reusable.get(key) or uuid.uuid4().hex
+            old = previous.get(record_id)
+            record = self._make_history_record(candidate, path, record_id, "queued")
+            records.append(replace(
+                record, updated_at=queued_at, queued_at=old.queued_at if old else queued_at,
+                batch_id=old.batch_id if old else batch_id, batch_index=old.batch_index if old else index,
+                progress=old.progress if old else 0.0, bytes_done=old.bytes_done if old else 0,
+                preferences=preferences, concurrency=concurrency, keep_cache=keep_cache,
+            ))
             entries.append((candidate, path, record_id))
-        self.history_records = self.history_store.upsert_many(records)
+        self.history_records = TaskStore.project(
+            self.history_store.upsert_many(records), {row.record_id for row in records},
+        )
         self._queue_entries = entries
         self._queue_source = self.url_var.get().strip()
         self._queue_requires_code = bool(self.access_code_var.get().strip())
@@ -1062,7 +1187,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self._queue_source != self.url_var.get().strip():
             return []
         statuses = {record.record_id: record.status for record in self.history_records}
-        return [entry for entry in self._queue_entries if statuses.get(entry[2]) in HISTORY_RETRY_STATES
+        video_states = HISTORY_RETRY_STATES - {"subtitle_pending"}
+        return [entry for entry in self._queue_entries if statuses.get(entry[2]) in video_states
                 and (entry[0].source_type == "baidupan" or not entry[1].exists())]
 
     def _sync_queue_retry(self) -> None:
@@ -1127,47 +1253,64 @@ class UniversalVideoDownloaderApp(tk.Tk):
             share_access_code=share_access_code or pikpak_access_code,
             overwrite_existing=overwrite_existing,
         )
-        total = len(queue)
-        completed = 0
-        failed = 0
-        stopped = False
-        for index, (candidate, output_path) in enumerate(queue, start=1):
-            if self.queue_stop_event.is_set():
-                stopped = True
-                break
-            position = {"index": index, "total": total}
-            self.event_buffer.put("queue_item_started", {**position, "candidate": candidate, "output": str(output_path)})
-            for attempt in range(1, BATCH_ITEM_MAX_ATTEMPTS + 1):
-                state, detail = self._run_download_attempt(factory, candidate, output_path)
-                if state != "failed":
-                    break
-                if self.queue_stop_event.is_set():
-                    state, detail = "stopped", {}
-                    break
-                if attempt == BATCH_ITEM_MAX_ATTEMPTS or not classify_error(detail["error"]).retryable:
-                    break
-                self.event_buffer.put(
-                    "queue_item_retry",
-                    {**position, **detail, "attempt": attempt + 1, "max_attempts": BATCH_ITEM_MAX_ATTEMPTS},
-                )
-                delay = min(5.0, BATCH_ITEM_RETRY_BACKOFF_SECONDS * attempt)
-                if self.queue_stop_event.wait(delay):
-                    state, detail = "stopped", {}
-                    break
-
-            self.event_buffer.put(f"queue_item_{state}", {**position, **detail})
-            if state == "completed":
-                completed += 1
-            elif state == "stopped":
-                stopped = True
-                break
-            else:
-                failed += 1
-
-        self.event_buffer.put(
-            "queue_finished",
-            {"completed": completed, "failed": failed, "total": total, "stopped": stopped},
+        self._scheduler().run(
+            [WorkItem(candidate, path) for candidate, path in queue],
+            lambda item: self._run_download_attempt(factory, item.candidate, item.output),
         )
+
+    def _scheduler(self) -> SerialQueue:
+        return SerialQueue(
+            self.queue_stop_event, self.event_buffer.put,
+            BATCH_ITEM_MAX_ATTEMPTS, BATCH_ITEM_RETRY_BACKOFF_SECONDS,
+        )
+
+    def _start_history_queue(self, records: list[DownloadRecord]) -> None:
+        """Snapshot only requested retryable rows on Tk, then dispatch without live UI credentials. @codex-comment"""
+        if self.is_downloading or self.is_analyzing:
+            return
+        plan = recovery_plan(records)
+        if not plan:
+            self.history_detail_var.set("当前范围没有需要继续的任务")
+            return
+        self.pending_history_retry = None
+        self._queue_entries = []
+        self._queue_source = ""
+        self._recovering = True
+        self._hide_notice()
+        self._begin_queue(len(plan))
+        self.download_thread = threading.Thread(
+            target=self._recovery_worker, args=(plan, self.history_records.copy()), daemon=True,
+        )
+        self.download_thread.start()
+
+    def _recovery_worker(self, plan: list[DownloadRecord], history: list[DownloadRecord]) -> None:
+        resolver = RecoveryResolver(discover_candidates, self.share_code_store, _completed_media_keys(history))
+        self._scheduler().run(plan, self._run_recovery_item, resolver)
+
+    def _run_recovery_item(self, item: WorkItem) -> tuple[str, dict]:
+        """Rebuild a single job from its saved options; caption-only retries never enter the video backend. @codex-comment"""
+        record = item.record
+        assert record is not None
+        candidate = item.candidate
+        if record.status == "subtitle_pending":
+            available = {track.language: track for track in candidate.subtitles if track.url}
+            tracks = tuple(available.get(lang, SubtitleTrack(lang)) for lang in record.pending_subtitles)
+            missing = save_hls_subtitles(
+                item.output, tracks, make_headers(candidate.referer or candidate.source_url),
+                self.queue_stop_event, self._core_callback,
+            )
+            if missing:
+                return "subtitle_pending", {"output": str(item.output), "pending_subtitles": missing}
+            return "completed", {"output": str(item.output)}
+
+        factory = _QueueJobFactory(
+            record.concurrency, record.keep_cache, record.preferences or DownloadPreferences(),
+            "", record.source_url, item.access_code, False,
+        )
+        state, detail = self._run_download_attempt(factory, candidate, item.output)
+        if state == "failed" and item.access_code and classify_error(detail["error"]).code in INVALID_SHARE_CODE_ERRORS:
+            self.share_code_store.forget(record.source_url, only_if=item.access_code)
+        return state, detail
 
     def _run_download_attempt(
         self, factory: _QueueJobFactory, candidate: VideoCandidate, output: Path
@@ -1180,7 +1323,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         def receive(event: str, payload: dict) -> None:
             nonlocal outcome
             if event == "completed":
-                outcome = "completed", {"output": str(payload.get("output") or output)}
+                detail = {"output": str(payload.get("output") or output)}
+                if payload.get("pending_subtitles"):
+                    outcome = "subtitle_pending", {**detail, "pending_subtitles": payload["pending_subtitles"]}
+                else:
+                    outcome = "completed", detail
             elif event == "stopped":
                 outcome = "stopped", {}
             elif event in {"failed", "fatal"}:
@@ -1381,6 +1528,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _refresh_format_details(self, candidates: list[VideoCandidate]) -> None:
         for item in self.format_tree.get_children():
             self.format_tree.delete(item)
+        if candidates and candidates[0].formats:
+            self.format_tab.grid()
+        else:
+            self.format_tab.grid_remove()
         for index, media_format in enumerate(candidates[0].formats if candidates else ()):
             self.format_tree.insert(
                 "",
@@ -1451,6 +1602,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if self.candidate_tree.exists(item):
                 self.candidate_tree.delete(item)
         self._candidate_ids = ()
+        self.workspace.grid_remove()
+        self.defaults.grid()
         self.candidate_query_var.set("")
         self.candidate_sort_var.set("原始顺序")
         self.candidates = []
@@ -1464,6 +1617,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         for item in self.candidate_tree.get_children():
             self.candidate_tree.delete(item)
         if hasattr(self, "format_tree"):
+            self.format_tab.grid_remove()
             for item in self.format_tree.get_children():
                 self.format_tree.delete(item)
         self.subtitle_combo.configure(values=("不下载字幕",))
@@ -1480,6 +1634,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         """Reflect analysis state in primary and history actions. @codex-comment"""
 
         self.is_analyzing = busy
+        self.active_name.configure(text="")
+        self._sync_dock()
         self.candidate_empty_label.configure(text="正在解析媒体" if busy else "暂无媒体")
         self.analyze_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
         self.status_var.set("正在解析媒体" if busy else "等待开始下载")
@@ -1501,7 +1657,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             except BrowserCompanionError:
                 pass
         finally:
-            self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
+            self._inbox_timer = self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
 
     def _accept_browser_media(self, candidate: BrowserCandidate) -> None:
         """Use the captured URL for transport while retaining its page for history."""
@@ -1588,10 +1744,24 @@ class UniversalVideoDownloaderApp(tk.Tk):
         except (OSError, subprocess.SubprocessError) as exc:
             self.event_buffer.put("browser_companion_install_error", {"error": str(exc)})
 
+    def _sync_dock(self):
+        self.new_button.configure(state=tk.DISABLED if self.is_downloading else tk.NORMAL,
+                                  image="" if self.is_downloading else self.theme.icon("plus", "white"))
+        if self.is_analyzing or self.is_downloading:
+            self.dock.grid()
+            if self.is_downloading:
+                self.task_controls.grid()
+            else:
+                self.task_controls.grid_remove()
+        else:
+            self.dock.grid_remove()
+
     def _set_downloading_state(self, active: bool) -> None:
         """Enable only controls supported by the current provider job. @codex-comment"""
 
         self.is_downloading = active
+        if hasattr(self, "dock"):
+            self._sync_dock()
         self.start_button.configure(state=tk.DISABLED if active else (tk.NORMAL if self.candidates else tk.DISABLED))
         self.analyze_button.configure(state=tk.DISABLED if active else tk.NORMAL)
         pause_supported = (
@@ -1611,13 +1781,30 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _core_callback(self, event: str, payload: dict) -> None:
         self.event_buffer.put(event, payload)
 
+    def _poll_download_events(self):
+        try:
+            self._drain_events()
+        finally:
+            self._events_timer = self.after(UI_REFRESH_INTERVAL_MS, self._poll_download_events)
+
     def _drain_events(self) -> None:
-        for event, payload in self.event_buffer.drain():
-            if event != "segment":
-                self._flush_segment_updates()
-            self._handle_event(event, payload)
-        self._flush_segment_updates()
-        self.after(UI_REFRESH_INTERVAL_MS, self._drain_events)
+        """Apply ordered worker events on Tk and persist one last state per ID per tick. @codex-comment"""
+        self._history_changes = {}
+        try:
+            for event, payload in self.event_buffer.drain():
+                if event != "segment":
+                    self._flush_segment_updates()
+                self._handle_event(event, payload)
+            self._flush_segment_updates()
+            if self._history_changes:
+                self.history_store.save_changes(list(self._history_changes.values()))
+        except OSError:
+            self._stop_download()
+            self._show_notice("warning", "任务记录保存失败", "请检查磁盘空间和目录权限。已保留先前的续传记录。")
+        finally:
+            if self._history_changes:
+                self._refresh_history()
+            self._history_changes = None
 
     def _handle_event(self, event: str, payload: dict) -> None:
         """Apply coalesced worker events and clear in-memory share codes at terminal states. @codex-comment"""
@@ -1670,6 +1857,27 @@ class UniversalVideoDownloaderApp(tk.Tk):
         elif event == "job_ready":
             if payload["job"] is self.current_job and not self.queue_stop_event.is_set():
                 self._set_downloading_state(True)
+        elif event == "queue_resolving":
+            self.current_candidate = None
+            self.current_record_id = ""
+            self.active_name.configure(text=payload["title"])
+            self.locate_button.configure(state=tk.DISABLED)
+            self.pause_button.configure(text="暂停", state=tk.DISABLED)
+            self.partial_button.configure(state=tk.DISABLED)
+            self._set_progress_busy(True)
+            self.status_var.set(f"正在恢复 {payload['index']}/{payload['total']}")
+            self.progress_detail_var.set(f"正在核对来源和本地文件 · {payload['title']}")
+        elif event == "queue_unresolved":
+            record = next((r for r in self.history_records if r.record_id == payload["record_id"]), None)
+            if record is not None:
+                status = "skipped" if payload["code"] == "skipped" else "failed"
+                if record.status == "subtitle_pending":
+                    status = "subtitle_pending"
+                _record_change(self, replace(
+                    record, status=status, error_code=payload["code"],
+                    error_message=payload["message"], updated_at=time.time(),
+                ))
+                self._log(f"{record.title}：{payload['message']}", "info" if status == "skipped" else "warning")
         elif event == "queue_item_started":
             self._progress_paused = False
             candidate = payload["candidate"]
@@ -1677,22 +1885,44 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.current_candidate = candidate
             index = int(payload.get("index", 1))
             entry = self._queue_entries[index - 1] if 0 < index <= len(self._queue_entries) else None
-            self.current_record_id = (entry[2] if entry and entry[1] == output_path else "") or self.history_retry_record_id or uuid.uuid4().hex
-            self.history_retry_record_id = ""
+            self.current_record_id = (
+                payload.get("record_id") or (entry[2] if entry and entry[1] == output_path else "")
+                or uuid.uuid4().hex
+            )
             self._reset_progress_estimator()
             self._set_progress_value(0, animate=False)
             self._set_progress_busy(True)
             self._draw_segments(0)
             self.pause_button.configure(text="暂停", state=tk.DISABLED)
             self.partial_button.configure(state=tk.DISABLED)
-            self._create_history_record(candidate, output_path)
+            self.active_name.configure(text=output_path.name)
+            self.locate_button.configure(state=tk.NORMAL)
+            self.pause_button.configure(image=self.theme.icon("pause"))
+            if candidate.source_type == "hls":
+                self.partial_button.grid()
+            else:
+                self.partial_button.grid_remove()
+            record = self._create_history_record(candidate, output_path)
             total = int(payload.get("total", 1))
-            self.status_var.set(f"正在下载 {index}/{total}")
+            action = "正在补字幕" if record.status == "subtitle_pending" else "正在下载"
+            self.status_var.set(f"{action} {index}/{total}")
             self.progress_detail_var.set(f"队列 {index}/{total} · 正在准备 {output_path.name}")
             self._log(f"队列 {index}/{total}：{redact_url(candidate.url)}")
         elif event == "share_access_confirmed":
-            if self.current_candidate is not None and self.current_candidate.source_type == "baidupan":
+            if not self._recovering and self.current_candidate is not None and self.current_candidate.source_type == "baidupan":
                 self._remember_share_code(self.current_candidate.source_url, self.access_code_var.get().strip())
+        elif event in {"subtitles_started", "queue_item_subtitle_pending"}:
+            self._set_progress_value(100, animate=False)
+            self._history_update(
+                status="subtitle_pending", progress=100.0, output_path=Path(payload["output"]),
+                pending_subtitles=tuple(payload["pending_subtitles"]), force=True,
+            )
+            if event == "subtitles_started":
+                self.pause_button.configure(state=tk.DISABLED)
+                self.partial_button.configure(state=tk.DISABLED)
+                self.status_var.set("视频已保存，正在下载字幕")
+            else:
+                self._log("视频已保存，待补字幕：" + "、".join(payload["pending_subtitles"]), "warning")
         elif event == "queue_item_completed":
             self.queue_completed += 1
             self._set_progress_value(100, animate=False)
@@ -1710,15 +1940,15 @@ class UniversalVideoDownloaderApp(tk.Tk):
             max_attempts = int(payload.get("max_attempts", BATCH_ITEM_MAX_ATTEMPTS))
             index = int(payload.get("index", 1))
             total = int(payload.get("total", 1))
-            error = classify_error(payload.get("error", "媒体下载未完成"))
+            reason = payload.get("message") or classify_error(payload.get("error", "媒体下载未完成")).message
             self.status_var.set(f"正在重试当前文件 {attempt}/{max_attempts}")
             self.progress_detail_var.set(f"队列 {index}/{total} · 当前文件第 {attempt}/{max_attempts} 次尝试")
-            self._log(f"当前文件上次尝试失败：{error.message}；开始第 {attempt}/{max_attempts} 次尝试", "warning")
+            self._log(f"当前文件上次尝试失败：{reason}；开始第 {attempt}/{max_attempts} 次尝试", "warning")
         elif event == "queue_item_failed":
             self._set_progress_value(self.current_progress_value, animate=False)
             self.queue_failed += 1
             error = classify_error(payload.get("error", "媒体下载未完成"))
-            if error.code in INVALID_SHARE_CODE_ERRORS:
+            if not self._recovering and error.code in INVALID_SHARE_CODE_ERRORS:
                 used_code = self.access_code_var.get().strip()
                 if used_code:
                     self.share_code_store.forget(self.url_var.get(), only_if=used_code)
@@ -1729,28 +1959,35 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._history_update(status="stopped", force=True)
             self._log("当前条目已停止，剩余队列不再启动。")
         elif event == "queue_finished":
-            self.history_retry_record_id = ""
-            self.access_code_var.set("")
+            if not self._recovering:
+                self.access_code_var.set("")
+            self._recovering = False
             self._set_downloading_state(False)
             self.current_job = None
             queued_ids = {entry[2] for entry in self._queue_entries}
-            pending = [replace(record, status="stopped") for record in self.history_records
-                       if record.record_id in queued_ids and record.status == "queued"]
-            if pending:
-                self.history_records = self.history_store.upsert_many(pending)
-                self._refresh_history()
+            for record in self.history_records:
+                if record.record_id in queued_ids and record.status == "queued":
+                    _record_change(self, replace(record, status="stopped"))
             self._sync_queue_retry()
             completed = int(payload.get("completed", 0))
             failed = int(payload.get("failed", 0))
             total = int(payload.get("total", 0))
-            if payload.get("stopped"):
+            skipped = int(payload.get("skipped", 0))
+            pending = int(payload.get("subtitle_pending", 0))
+            if pending or skipped:
+                summary = f"完成 {completed} · 跳过 {skipped} · 待补字幕 {pending} · 失败 {failed}"
+                title = "下载队列已停止" if payload.get("stopped") else "下载队列已完成"
+                self.status_var.set(title)
+                self.progress_detail_var.set(summary)
+                self._show_notice("warning" if pending or failed else "info", title, summary)
+            elif payload.get("stopped"):
                 self.status_var.set("下载队列已停止")
                 self.progress_detail_var.set(f"已停止：完成 {completed} 项，失败 {failed} 项，未完成 {max(0, total - completed - failed)} 项")
                 self._show_notice("info", "队列已停止", f"已完成 {completed}/{total} 项，已下载数据和续传缓存均已保留。")
             elif failed:
                 self.status_var.set("下载队列已完成，部分项目需重试")
                 self.progress_detail_var.set(f"已处理 {total} 项：完整下载 {completed} 项，失败 {failed} 项")
-                self._show_notice("warning", "队列已完成", f"成功 {completed} 项，失败 {failed} 项；可在任务记录中选择失败项继续下载。")
+                self._show_notice("warning", "队列已完成", f"成功 {completed} 项，失败 {failed} 项。失败的任务已列入“需重试”。")
             else:
                 self.status_var.set("下载队列已完成")
                 self.progress_detail_var.set(f"已完成 {completed}/{total} 项")
@@ -1767,14 +2004,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._progress_paused = True
             self._paused_progress_busy = self._progress_busy
             self._set_progress_value(self.current_progress_value, animate=False)
-            self.pause_button.configure(text="继续")
+            self.pause_button.configure(text="继续", image=self.theme.icon("play"))
             self.status_var.set("已暂停")
             self._history_update(status="paused", force=True)
         elif event == "resumed":
             self._progress_paused = False
             if self.__dict__.get("_paused_progress_busy"):
                 self._set_progress_busy(True)
-            self.pause_button.configure(text="暂停")
+            self.pause_button.configure(text="暂停", image=self.theme.icon("pause"))
             self.status_var.set("继续下载")
             self._history_update(status="downloading", force=True)
         elif event == "stopping":
@@ -1874,6 +2111,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             else:
                 self._show_notice("warning", "没有找到可下载媒体", "请确认页面仍可访问；受保护页面可以尝试连接浏览器后重新解析。")
             return
+        self.defaults.grid_remove()
+        self.workspace.grid()
         self.candidate_empty_label.place_forget()
         for index, candidate in enumerate(candidates):
             self.candidate_tree.insert(
@@ -1932,19 +2171,25 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._progress_target = min(100.0, max(0.0, value))
         shown = float(self.progress["value"])
         if not animate or self.reduce_motion_var.get() or self._progress_paused or self.queue_stop_event.is_set() or shown >= self._progress_target:
-            self.progress["value"] = self._progress_target
+            self._paint_progress(self._progress_target)
             return
         self._animate_progress()
+
+    def _paint_progress(self, value):
+        self.progress["value"] = value
+        if self.is_downloading and self.current_record_id:
+            self.history_tree.show_progress(self.current_record_id, value)
 
     def _animate_progress(self) -> None:
         self._motion_after_id = None
         shown = float(self.progress["value"])
         remaining = self._progress_target - shown
-        self.progress["value"] = self._progress_target if remaining < 0.1 else shown + remaining * 0.35
+        self._paint_progress(self._progress_target if remaining < 0.1 else shown + remaining * 0.35)
         if remaining >= 0.1:
             self._motion_after_id = self.after(16, self._animate_progress)
 
     def _on_motion_preference_changed(self) -> None:
+        self.main_notebook.settle()
         if self._progress_busy:
             self._set_progress_busy(True)
         else:
@@ -2063,18 +2308,22 @@ class UniversalVideoDownloaderApp(tk.Tk):
             return "partial"
         return "pending"
 
-    def _create_history_record(self, candidate: VideoCandidate, output_path: Path) -> None:
-        """Create or restart local history without persisting signed URLs or access credentials. @codex-comment"""
-
-        record = self._make_history_record(candidate, output_path, self.current_record_id)
-        self.history_records = self.history_store.upsert(record)
-        self._refresh_history()
+    def _create_history_record(self, candidate: VideoCandidate, output_path: Path) -> DownloadRecord:
+        """Retain the queue snapshot and don't change subtitle repair into a video job on restart."""
+        previous = next((r for r in self.history_records if r.record_id == self.current_record_id), None)
+        if previous is not None and previous.status == "subtitle_pending":
+            return previous
+        if previous:
+            record = replace(previous, status="preparing", updated_at=time.time(), error_code="", error_message="")
+        else:
+            record = self._make_history_record(candidate, output_path, self.current_record_id)
+        _record_change(self, record)
+        return record
 
     def _make_history_record(self, candidate: VideoCandidate, output_path: Path,
                              record_id: str, status: str = "preparing") -> DownloadRecord:
         source_url = _history_source_url(candidate)
         host = urlparse(source_url).hostname or ""
-        previous = next((item for item in self.history_records if item.record_id == record_id), None)
         return DownloadRecord(
             record_id=record_id,
             title=sanitize_file_name(candidate.title.split(" / ", 1)[0], "video"),
@@ -2084,8 +2333,6 @@ class UniversalVideoDownloaderApp(tk.Tk):
             output_path=str(output_path),
             status=status,
             media_key=_candidate_media_key(candidate),
-            progress=previous.progress if previous else 0.0,
-            bytes_done=previous.bytes_done if previous else 0,
             updated_at=time.time(),
         )
 
@@ -2097,6 +2344,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         error: UserFacingError | None = None,
         force: bool = False,
         output_path: Path | None = None,
+        pending_subtitles: tuple[str, ...] = (),
     ) -> None:
         if not self.current_record_id:
             return
@@ -2110,8 +2358,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         current = next((item for item in self.history_records if item.record_id == self.current_record_id), None)
         if current is None:
             return
+        if current.status == "subtitle_pending" and status != "completed":
+            status = "subtitle_pending"
+            pending_subtitles = pending_subtitles or current.pending_subtitles
         completed_bytes = None
-        if status == "completed" and output_path is not None:
+        if status in {"completed", "subtitle_pending"} and output_path is not None:
             try:
                 if output_path.is_file():
                     completed_bytes = output_path.stat().st_size
@@ -2124,54 +2375,55 @@ class UniversalVideoDownloaderApp(tk.Tk):
             bytes_done=completed_bytes if completed_bytes is not None else max(current.bytes_done, self.current_bytes_done),
             output_path=str(output_path) if output_path is not None else current.output_path,
             updated_at=now,
-            error_code=error.code if error else ("" if status == "completed" else current.error_code),
-            error_message=error.message if error else ("" if status == "completed" else current.error_message),
+            pending_subtitles=pending_subtitles,
+            error_code=error.code if error else "",
+            error_message=error.message if error else "",
         )
-        self.history_records = self.history_store.upsert(updated)
+        if status == "subtitle_pending" and not error:
+            updated.error_code = "subtitle_pending"
+            updated.error_message = "视频已保存，待补字幕：" + "、".join(pending_subtitles)
+        _record_change(self, updated)
         self.last_history_write = now
-        self._refresh_history()
 
     def _refresh_history(self) -> None:
-        """Reconcile changed rows while retaining selection, focus, and scroll position. @codex-comment"""
-
-        if not hasattr(self, "history_tree"):
-            return
-        existing = self.history_tree.get_children()
-        previous_rows = getattr(self, "_history_rows", {})
-        query = self.history_search.get().strip() if hasattr(self, "history_search") else ""
+        """Project one shared set of records into the sidebar counts and the current viewport. @codex-comment"""
+        query = self.history_search.get().strip()
         if query == "搜索任务或来源":
             query = ""
-        visible_records = [
-            record for record in self.history_records if _history_record_matches(record, query, self.history_filter_var.get())
-        ]
-        self.history_summary_var.set(f"{len(visible_records)} / {len(self.history_records)} 个任务")
-        visible_ids = tuple(record.record_id for record in visible_records)
-        visible_set = set(visible_ids)
-        scroll_position = self.history_tree.yview()[0]
-        for item in existing:
-            if item not in visible_set:
-                self.history_tree.delete(item)
-        rows = {}
-        existing_set = set(existing)
-        for record in visible_records:
-            values = (
-                record.title,
-                _history_type_label(record.source_type),
-                _history_status_label(record.status),
-                f"{record.progress:.0f}%",
-                _format_size(record.bytes_done),
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(record.updated_at)),
-                record.output_path,
+        scope = self.history_filter_var.get()
+        rows = [r for r in self.history_records if _history_record_matches(r, query, scope)]
+        self.history_tree.set_rows(rows)
+        self._history_rows = self.history_tree.rows
+        counts = Counter(r.status for r in self.history_records)
+        total = len(self.history_records)
+        self.history_title.configure(text="全部任务" if scope == "全部状态" else scope)
+        for key, _, _icon in FILTERS:
+            count = {
+                "全部状态": total, "进行中": sum(counts[s] for s in ACTIVE),
+                "未完成": total - counts["completed"] - counts["skipped"],
+            }.get(key, counts[_history_filter_status(key)])
+            self.nav[key][1].configure(text=str(count) if count else "")
+        self._update_navigation()
+        self.history_summary_var.set(f"找到 {len(rows)} 个任务" if query else f"{len(rows)} 个任务")
+        if rows:
+            self.empty.place_forget()
+        else:
+            initial = not total and not query and scope == "全部状态"
+            title = "还没有下载任务" if initial else "未找到匹配的任务" if query else "这里暂无任务"
+            self.empty_label.configure(image=self.theme.crop(240 if initial else 324, 192, 80), text="\n" + title)
+            self.empty_action.configure(
+                state=tk.DISABLED if initial and self.is_downloading else tk.NORMAL,
+                text="粘贴链接" if initial else "显示全部任务",
+                image=self.theme.icon("clipboard" if initial else "layers"),
+                command=self._paste_new if initial else partial(self._show_tasks, reset=True),
             )
-            rows[record.record_id] = (record.status, values)
-            if record.record_id not in existing_set:
-                self.history_tree.insert("", tk.END, iid=record.record_id, tags=(record.status,), values=values)
-            elif previous_rows.get(record.record_id) != rows[record.record_id]:
-                self.history_tree.item(record.record_id, tags=(record.status,), values=values)
-        if existing != visible_ids:
-            self.history_tree.set_children("", *visible_ids)
-            self.history_tree.yview_moveto(scroll_position)
-        self._history_rows = rows
+            self.empty.place(relx=0.5, rely=0.43, anchor="center")
+        if total or query:
+            self.history_toolbar.grid()
+            self.history_line.grid()
+        else:
+            self.history_toolbar.grid_remove()
+            self.history_line.grid_remove()
         self._sync_history_actions()
 
     def _selected_history(self) -> DownloadRecord | None:
@@ -2187,20 +2439,50 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if not hasattr(self, "history_retry_button") or not hasattr(self, "history_tree"):
             return
         record = self._selected_history()
-        enabled = bool(
-            record
-            and record.status in HISTORY_RETRY_STATES
-            and not self.is_analyzing
-            and not self.is_downloading
+        selected = set(self.history_tree.selection())
+        idle = not self.is_analyzing and not self.is_downloading
+        unfinished = [r for r in self.history_records if r.status in HISTORY_RETRY_STATES]
+        count = sum(r.record_id in selected for r in unfinished)
+        visible = sum(r.record_id in self._history_rows for r in unfinished)
+        multi = len(selected) > 1
+        action = "补下载字幕" if record and record.status == "subtitle_pending" else "继续下载"
+        self.history_retry_button.configure(
+            state=tk.NORMAL if idle and count else tk.DISABLED,
+            text="继续所选" if multi else action,
         )
-        self.history_retry_button.configure(state=tk.NORMAL if enabled else tk.DISABLED)
-        if hasattr(self, "history_open_button"):
-            self.history_open_button.configure(state=tk.NORMAL if record and record.output_path else tk.DISABLED)
-        if hasattr(self, "history_detail_var"):
-            self.history_detail_var.set(
-                f"{_history_status_label(record.status)} · {record.error_message or record.title}"
-                if record else "请选择任务查看状态"
-            )
+        filtered = self.history_filter_var.get() != "全部状态" or self.history_search.get().strip() not in {"", "搜索任务或来源"}
+        self.history_all_button.configure(
+            state=tk.NORMAL if idle and visible else tk.DISABLED,
+            text=f"继续筛选结果 ({visible})" if filtered else f"继续全部未完成 ({visible})",
+        )
+        terminal = any(r.status in {"completed", "skipped"} for r in self.history_records)
+        self.history_clear_button.configure(state=tk.NORMAL if idle and terminal else tk.DISABLED)
+        self.history_open_button.configure(state=tk.NORMAL if not multi and record and record.output_path else tk.DISABLED)
+        for button, show in (
+            (self.history_all_button, visible and idle), (self.history_clear_button, terminal and idle),
+            (self.history_open_button, not multi), (self.history_retry_button, count and idle),
+        ):
+            if show:
+                button.grid()
+            else:
+                button.grid_remove()
+        if multi:
+            self.history_detail_var.set(f"已选 {len(selected)} 项 · 可继续 {count} 项")
+            self.location_entry.grid_remove()
+        elif record:
+            self.history_detail_var.set(f"{_history_status_label(record.status)} · {record.error_message or record.title}")
+            self.location_entry.grid()
+            if self.location_var.get() != record.output_path:
+                self.location_var.set(record.output_path)
+                self.location_entry.xview_moveto(1.0)
+        if record:
+            self.selection_bar.grid()
+        else:
+            self.selection_bar.grid_remove()
+        self.history_tree.invalidate()
+
+    def _retry_visible_history(self) -> None:
+        self._start_history_queue([r for r in self.history_records if r.record_id in self._history_rows])
 
     def _open_history_output(self) -> None:
         record = self._selected_history()
@@ -2220,7 +2502,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.history_detail_var.set(classify_error(exc).message)
 
     def _retry_history(self) -> None:
-        """Re-analyze one retryable history source and continue into its original output path. @codex-comment"""
+        """Keep the interactive code prompt for one video; restore bulk and subtitle jobs in order."""
+        tree = self.__dict__.get("history_tree")
+        if tree is not None and len(tree.selection()) > 1:
+            selected = set(tree.selection())
+            self._start_history_queue([r for r in self.history_records if r.record_id in selected])
+            return
 
         record = self._selected_history()
         if not record:
@@ -2236,7 +2523,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("warning", "保存位置不可用", "这条旧记录缺少保存位置，请重新建立下载任务。")
             return
 
-        self._resume_history_record(record)
+        if record.status == "subtitle_pending":
+            self._start_history_queue([record])
+        else:
+            self._resume_history_record(record)
 
     def _resume_history_record(self, record: DownloadRecord) -> None:
         self.url_var.set(record.source_url)
@@ -2280,12 +2570,30 @@ class UniversalVideoDownloaderApp(tk.Tk):
         output_dir, file_name = _history_output_settings(record)
         self.output_dir_var.set(str(output_dir))
         self.file_name_var.set(file_name)
-        self.history_retry_record_id = record.record_id
+        if record.preferences is not None:
+            prefs = record.preferences
+            self.concurrency_var.set(str(record.concurrency))
+            self.keep_cache_var.set(record.keep_cache)
+            self.quality_var.set({"720p": "最高 720p", "1080p": "最高 1080p", "compact": "较小文件"}.get(prefs.quality, "最佳质量"))
+            self.auto_subtitle_var.set(prefs.include_auto_subtitles)
+            self.embed_subtitle_var.set(prefs.embed_subtitles)
+            self.subtitle_format_var.set(prefs.subtitle_format)
+            language = next(iter(prefs.subtitle_languages), "")
+            choice = next((key for key, (lang, _) in self.subtitle_choices.items() if lang == language), language)
+            self.subtitle_var.set("全部可用" if language == "all" else choice or "不下载字幕")
         self._show_notice("info", "继续下载", f"正在从已有进度继续 {Path(record.output_path).name}。")
-        self._start_download()
+        self._start_download(retry_id=record.record_id)
 
     def _clear_completed_history(self) -> None:
-        self.history_records = self.history_store.clear_completed()
+        if self.is_analyzing or self.is_downloading:
+            return
+        if not messagebox.askyesno("清除任务记录", "清除所有已完成和已跳过的记录？本地文件不会删除。", parent=self):
+            return
+        try:
+            self.history_records = TaskStore.project(self.history_store.clear_completed())
+        except OSError as exc:
+            self.history_detail_var.set(str(exc))
+            return
         self._refresh_history()
 
     def _show_error(self, error: UserFacingError) -> None:
@@ -2333,15 +2641,35 @@ class UniversalVideoDownloaderApp(tk.Tk):
         job = self.current_job
         if job:
             job.stop()
+        if self.is_downloading:
+            self._drain_events()
         self.destroy()
 
     def destroy(self) -> None:
+        self.main_notebook.settle()
         self._cancel_progress_motion()
         self.progress.stop()
-        if self._filter_after_id is not None:
-            self.after_cancel(self._filter_after_id)
-            self._filter_after_id = None
+        for timer in (self._filter_after_id, self._events_timer, self._inbox_timer):
+            if timer is not None:
+                self.after_cancel(timer)
         super().destroy()
+
+
+def _record_change(app: UniversalVideoDownloaderApp, record: DownloadRecord) -> None:
+    """Update the visible row in place and journal it now or in the active event batch. @codex-comment"""
+    changes = app.__dict__.get("_history_changes")
+    if changes is None:
+        app.history_store.upsert(record)
+    else:
+        changes[record.record_id] = record
+    for index, previous in enumerate(app.history_records):
+        if previous.record_id == record.record_id:
+            app.history_records[index] = record
+            break
+    else:
+        app.history_records.insert(0, record)
+    if changes is None:
+        app._refresh_history()
 
 
 def _open_folder(path: Path) -> None:
@@ -2507,6 +2835,8 @@ def _history_status_label(status: str) -> str:
         "downloading": "下载中",
         "paused": "已暂停",
         "completed": "已完成",
+        "subtitle_pending": "待补字幕",
+        "skipped": "已跳过",
         "failed": "需重试",
         "stopped": "已停止",
         "interrupted": "已中断",
@@ -2527,8 +2857,11 @@ def _history_type_label(source_type: str) -> str:
 def _history_filter_status(label: str) -> str | None:
     return {
         "排队中": "queued",
+        "准备中": "preparing",
         "下载中": "downloading",
         "已完成": "completed",
+        "待补字幕": "subtitle_pending",
+        "已跳过": "skipped",
         "需重试": "failed",
         "已暂停": "paused",
         "已中断": "interrupted",
@@ -2537,7 +2870,9 @@ def _history_filter_status(label: str) -> str | None:
 
 
 def _history_record_matches(record: DownloadRecord, query: str, filter_label: str) -> bool:
-    if filter_label == "未完成" and record.status == "completed":
+    if filter_label == "进行中" and record.status not in ACTIVE:
+        return False
+    if filter_label == "未完成" and record.status in {"completed", "skipped"}:
         return False
     expected_status = _history_filter_status(filter_label)
     if expected_status and record.status != expected_status:
@@ -2557,31 +2892,6 @@ def _history_record_matches(record: DownloadRecord, query: str, filter_label: st
     return normalized_query in searchable
 
 
-def _history_source_url(candidate: VideoCandidate) -> str:
-    """Return a query-free retry source, using a canonical YouTube ID path when available. @codex-comment"""
-
-    media_id = candidate.media_id.strip()
-    safe_media_id = bool(media_id) and len(media_id) <= 128 and all(character.isalnum() or character in "_-" for character in media_id)
-    if candidate.source_type == "youtube" and safe_media_id:
-        return f"https://youtu.be/{media_id}"
-    return redact_url(candidate.source_url or candidate.url)
-
-
-def _history_retry_source_available(record: DownloadRecord) -> bool:
-    """Reject legacy retry sources whose essential query identity was removed. @codex-comment"""
-
-    parsed = urlparse(record.source_url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return False
-    host = (parsed.hostname or "").lower().removeprefix("www.")
-    if record.source_type == "youtube":
-        if host == "youtu.be":
-            return bool(parsed.path.strip("/"))
-        if host.endswith("youtube.com") and parsed.path.rstrip("/") == "/watch":
-            return bool(parse_qs(parsed.query).get("v"))
-    return True
-
-
 def _history_output_settings(record: DownloadRecord) -> tuple[Path, str]:
     """Map a history output to the directory and filename controls expected by its provider. @codex-comment"""
 
@@ -2589,59 +2899,6 @@ def _history_output_settings(record: DownloadRecord) -> tuple[Path, str]:
     if record.source_type == "baidupan":
         return output, "由分享目录决定"
     return output.parent, output.name
-
-
-def _history_retry_candidate_index(record: DownloadRecord, candidates: list[VideoCandidate]) -> int | None:
-    """Match exact media identity first, then one unambiguous title/type fallback. @codex-comment"""
-
-    if record.media_key:
-        exact = [index for index, candidate in enumerate(candidates) if _candidate_media_key(candidate) == record.media_key]
-        if len(exact) == 1:
-            return exact[0]
-        routes = [
-            (index, javrate_stream_identity(candidate.source_url, candidate.url))
-            for index, candidate in enumerate(candidates)
-            if candidate.source_type == record.source_type == "hls"
-            and _history_source_url(candidate) == record.source_url
-        ]
-        if any(identity for _, identity in routes) and record.output_path:
-            old = legacy_hls_playlist_url(Path(record.output_path).expanduser(), record.media_key)
-            identity = javrate_stream_identity(record.source_url, old)
-            if identity:
-                matches = [index for index, route in routes if route == identity]
-                if len(matches) == 1:
-                    return matches[0]
-        return None
-
-    title_matches = [
-        index
-        for index, candidate in enumerate(candidates)
-        if candidate.source_type == record.source_type
-        and sanitize_file_name(candidate.title.split(" / ", 1)[0], "video").casefold() == record.title.casefold()
-    ]
-    if len(title_matches) == 1:
-        return title_matches[0]
-    return None
-
-
-def _candidate_media_key(candidate: VideoCandidate) -> str:
-    """Hash a credential-free stable provider ID or media URL for duplicate detection. @codex-comment"""
-
-    source_type = candidate.source_type.strip().lower() or "unknown"
-    if source_type == "hls":
-        route = javrate_stream_identity(candidate.source_url, candidate.url)
-        if route:
-            return hashlib.sha256(f"hls|route|{route}".encode("utf-8")).hexdigest()
-    if candidate.media_id:
-        identity = f"{source_type}|id|{candidate.media_id.strip()}"
-    else:
-        raw_url = candidate.source_url if source_type == "baidupan" else (candidate.url or candidate.source_url)
-        normalized_url = media_identity_url(raw_url)
-        identity = f"{source_type}|url|{normalized_url}"
-        source_url = redact_url(candidate.source_url)
-        if candidate.playlist_index and normalized_url == source_url:
-            identity += f"|playlist-index|{candidate.playlist_index}"
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def _deduplicate_candidates(candidates: list[VideoCandidate]) -> tuple[list[VideoCandidate], int]:
@@ -2658,20 +2915,30 @@ def _deduplicate_candidates(candidates: list[VideoCandidate]) -> tuple[list[Vide
     return unique, len(candidates) - len(unique)
 
 
+def _completed_media_keys(records: list[DownloadRecord]) -> set[str]:
+    keys = set()
+    for record in records:
+        if record.status not in {"completed", "subtitle_pending"} or not record.media_key or not record.output_path:
+            continue
+        try:
+            path = Path(record.output_path).expanduser()
+            if record.source_type == "baidupan":
+                if path.is_dir():
+                    keys.add(record.media_key)
+            elif path.is_file() and path.stat().st_size >= max(1, record.bytes_done):
+                keys.add(record.media_key)
+        except (OSError, RuntimeError):
+            continue
+    return keys
+
+
 def _duplicate_queue_indices(
     queue: list[tuple[VideoCandidate, Path]],
     history_records: list[DownloadRecord],
 ) -> set[int]:
     """Find queue items backed by an existing target or an available completed-history output. @codex-comment"""
 
-    completed_media = {
-        record.media_key
-        for record in history_records
-        if record.status == "completed"
-        and record.media_key
-        and record.output_path
-        and Path(record.output_path).expanduser().exists()
-    }
+    completed_media = _completed_media_keys(history_records)
     duplicates: set[int] = set()
     for index, (candidate, output_path) in enumerate(queue):
         target_exists = candidate.source_type != "baidupan" and output_path.exists()
@@ -2774,5 +3041,9 @@ if __name__ == "__main__":
             app.update()
             app.destroy()
     else:
-        app = UniversalVideoDownloaderApp()
+        try:
+            app = UniversalVideoDownloaderApp()
+        except OSError as exc:
+            messagebox.showerror("无法打开下载器", str(exc))
+            raise SystemExit(1) from exc
         app.mainloop()

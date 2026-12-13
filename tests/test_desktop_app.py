@@ -43,66 +43,6 @@ from m3u8_desktop_app import (
 )
 
 
-@pytest.fixture(scope="module")
-def _desktop_window(tmp_path_factory):
-    history_path = tmp_path_factory.mktemp("desktop-ui") / "history.json"
-    # A desktop session owns one Tcl interpreter; reset its state between cases.
-    with (
-        patch.object(m3u8_desktop_app, "default_history_path", lambda: history_path),
-        patch.object(m3u8_desktop_app, "BrowserInbox", lambda: object()),
-        patch.object(UniversalVideoDownloaderApp, "_poll_browser_inbox", lambda self: None),
-    ):
-        try:
-            app = UniversalVideoDownloaderApp()
-        except tk.TclError as exc:
-            if "display" in str(exc).lower():
-                pytest.skip("Native UI tests require a display")
-            raise
-        app.withdraw()
-        yield app
-        app.destroy()
-
-
-@pytest.fixture
-def desktop_ui(_desktop_window, tmp_path):
-    app = _desktop_window
-    app.is_downloading = False
-    app.is_analyzing = False
-    app.current_candidate = None
-    app.current_job = None
-    app.current_record_id = ""
-    app.partial_export_job = None
-    app._queue_entries = []
-    app._queue_source = ""
-    app._progress_paused = False
-    app.reduce_motion_var.set(False)
-    app._set_progress_value(0, animate=False)
-    app.queue_stop_event.clear()
-    app.history_records = []
-    app.history_store = m3u8_desktop_app.DownloadHistoryStore(tmp_path / "history.json")
-    app._refresh_history()
-    app.pending_history_retry = None
-    app.history_retry_record_id = ""
-    app._analysis_url = ""
-    app.url_var.set("")
-    app._clear_candidates()
-    app._sync_input_controls()
-    app._set_advanced_visible(False)
-    app.access_code_var.set("")
-    app.remember_share_code_var.set(True)
-    app.share_code_store = m3u8_desktop_app.ShareCodeStore(tmp_path / "share_codes")
-    app.referer_var.set("")
-    app.concurrency_var.set("8")
-    app.advanced_error_var.set("")
-    app.event_buffer.drain()
-    callback_errors = []
-    app.report_callback_exception = lambda *args: callback_errors.append(args)
-    app.output_dir_var.set(str(tmp_path / "output"))
-    yield app
-    app.update()
-    assert not callback_errors
-
-
 def _render_demo_candidates(app, count=3, source_type="direct"):
     app.url_var.set("https://example.com/collection")
     app._analysis_url = app.url_var.get()
@@ -264,12 +204,11 @@ def test_history_recovery_keeps_exact_filename_after_tk_selection_event(desktop_
         status="failed", media_key=_candidate_media_key(candidate),
     )
     started = []
-    monkeypatch.setattr(app, "_start_download", lambda: started.append(app.file_name_var.get()))
+    monkeypatch.setattr(app, "_start_download", lambda *, retry_id: started.append((retry_id, app.file_name_var.get())))
     app._continue_history_after_analysis()
     app.update()
-    assert started == [output.name]
+    assert started == [("retry-demo", output.name)]
     assert app.file_name_var.get() == output.name
-    assert app.history_retry_record_id == "retry-demo"
 
 
 def test_output_directory_cannot_be_empty(desktop_ui, monkeypatch):
@@ -780,13 +719,13 @@ def test_share_code_recovers_history_after_reopening(desktop_ui, monkeypatch):
     output = Path(app.output_dir_var.get()) / "fixture.mp4"
     record = app._make_history_record(candidate, output, "fixture-record", "failed")
     app.history_store.upsert(record)
-    assert code not in app.history_store.path.read_text(encoding="utf-8")
+    assert code.encode() not in app.history_store.path.read_bytes()
     assert code not in app.log_text.get("1.0", "end")
 
     app.url_var.set("")
     app.share_code_store = m3u8_desktop_app.ShareCodeStore(app.share_code_store.root)
     started = []
-    monkeypatch.setattr(app, "_start_download", lambda: started.append((app.history_retry_record_id, app.access_code_var.get())))
+    monkeypatch.setattr(app, "_start_download", lambda *, retry_id: started.append((retry_id, app.access_code_var.get())))
     app._resume_history_record(record)
     for event, payload in app.event_buffer.drain():
         app._handle_event(event, payload)
@@ -1483,7 +1422,7 @@ def test_continue_history_after_analysis_reuses_record_id_and_exact_output(tmp_p
         media_key=_candidate_media_key(candidate),
     )
     values: dict[str, str] = {}
-    started: list[bool] = []
+    started: list[str] = []
     selected: list[str] = []
     app = object.__new__(UniversalVideoDownloaderApp)
     app.pending_history_retry = record
@@ -1497,14 +1436,13 @@ def test_continue_history_after_analysis_reuses_record_id_and_exact_output(tmp_p
     app.output_dir_var = SimpleNamespace(set=lambda value: values.__setitem__("dir", value))
     app.file_name_var = SimpleNamespace(set=lambda value: values.__setitem__("name", value))
     app._show_notice = lambda *_args: None
-    app._start_download = lambda: started.append(True)
+    app._start_download = lambda *, retry_id: started.append(retry_id)
 
     app._continue_history_after_analysis()
 
     assert selected == ["0"]
     assert values == {"dir": str(tmp_path), "name": "episode.mp4"}
-    assert app.history_retry_record_id == "retry-1"
-    assert started == [True]
+    assert started == ["retry-1"]
 
 
 @pytest.mark.parametrize("candidate_count", [1, 2])
@@ -1778,61 +1716,35 @@ def test_segment_dirty_block_matches_nondivisible_boundaries():
     assert app._block_status(1) == "done"
 
 
-def test_history_refresh_updates_rows_in_place():
-    class Tree:
-        def __init__(self):
-            self.rows = {}
-            self.order = []
-            self.selected = "b"
-            self.scroll = 0.4
-            self.mutations = []
-
-        def get_children(self):
-            return tuple(self.order)
-
-        def insert(self, _parent, _index, iid, **values):
-            self.rows[iid] = values
-            self.order.append(iid)
-            self.mutations.append(("insert", iid))
-
-        def item(self, iid, **values):
-            self.rows[iid] = values
-            self.mutations.append(("update", iid))
-
-        def delete(self, iid):
-            self.rows.pop(iid)
-            self.order.remove(iid)
-            if self.selected == iid:
-                self.selected = ""
-            self.mutations.append(("delete", iid))
-
-        def set_children(self, _parent, *ids):
-            self.order = list(ids)
-
-        def yview(self):
-            return (self.scroll, 0.7)
-
-        def yview_moveto(self, value):
-            self.scroll = value
-
-    tree = Tree()
-    a = DownloadRecord("a", "A", "direct", "", "", "video-a.mp4", "downloading")
-    b = replace(a, record_id="b", title="B")
-    app = SimpleNamespace(
-        history_tree=tree, history_records=[a, b], _history_rows={},
-        history_search=SimpleNamespace(get=lambda: ""), history_filter_var=SimpleNamespace(get=lambda: "all"),
-        history_summary_var=SimpleNamespace(set=lambda _value: None), _sync_history_actions=lambda: None,
-    )
-    UniversalVideoDownloaderApp._refresh_history(app)
-    tree.mutations.clear()
-    app.history_records = [replace(a, progress=20), b]
-    UniversalVideoDownloaderApp._refresh_history(app)
-    assert tree.mutations == [("update", "a")]
-    assert tree.selected == "b" and tree.scroll == 0.4
-    tree.mutations.clear()
-    UniversalVideoDownloaderApp._refresh_history(app)
-    assert tree.mutations == []
-
+def test_history_refresh_updates_rows_in_place(desktop_ui):
+    app = desktop_ui
+    app.update()
+    app.geometry("1040x720+-4000+20")
+    app.deiconify()
+    try:
+        template = DownloadRecord("a", "A", "direct", "", "", "sample.mp4", "downloading")
+        app.history_records = [replace(template, record_id=str(i)) for i in range(50)]
+        app._show_tasks(reset=True)
+        app.update()
+        tree = app.history_tree
+        tree.selection_set("21")
+        app.update()
+        tree.scroll("moveto", 0.4)
+        app.update()
+        scroll = tree.yview()
+        before = {idx: tree.find_withtag(f"row{idx}") for idx in tree.painted}
+        assert 20 in before and 21 in before
+        app.history_records[20] = replace(app.history_records[20], progress=20)
+        app._refresh_history()
+        app.update()
+        after = {idx: tree.find_withtag(f"row{idx}") for idx in tree.painted}
+        assert [idx for idx in before if before[idx] != after[idx]] == [20]
+        assert tree.selection() == ("21",) and tree.yview() == scroll
+        app._refresh_history()
+        app.update()
+        assert {idx: tree.find_withtag(f"row{idx}") for idx in tree.painted} == after
+    finally:
+        app.withdraw()
 
 def test_v2_brand_assets_cover_windows_icon_sizes() -> None:
     assets = Path(__file__).resolve().parents[1] / "assets"
@@ -2035,7 +1947,7 @@ def test_queue_retry_requires_reentry_of_cleared_share_code(desktop_ui, monkeypa
     app._retry_unfinished_queue()
     assert app.advanced_visible
     assert "提取码" in app.notice_title.cget("text")
-    assert "demo-code" not in app.history_store.path.read_text(encoding="utf-8")
+    assert b"demo-code" not in app.history_store.path.read_bytes()
 
 
 @pytest.mark.parametrize("status,expected", [("queued", True), ("failed", True), ("stopped", True),
@@ -2120,5 +2032,148 @@ def test_new_analysis_after_stop_starts_busy_motion(desktop_ui, monkeypatch):
     assert str(app.progress["mode"]) == "determinate" and not app._motion_after_id
 
 
+def _finish_recovery(app):
+    app.download_thread.join(timeout=5)
+    assert not app.download_thread.is_alive()
+    app._drain_events()
+    assert not app.is_downloading
+
+
+@pytest.mark.parametrize("action", ["selected", "filtered"])
+def test_restart_recovery_from_history_respects_order_settings_and_scope(desktop_ui, tmp_path, monkeypatch, action):
+    app = desktop_ui
+    _render_demo_candidates(app, 4)
+    candidates = app.candidates.copy()
+    prefs = DownloadPreferences("720p", ("en",), True, "vtt")
+    app._persist_queue([(c, tmp_path / f"{i}.mp4") for i, c in enumerate(candidates)], prefs, 3, False)
+    initial = app.history_store.load()
+    app.history_store.save_changes([
+        replace(initial[0], status="failed", updated_at=4),
+        replace(initial[1], status="failed", updated_at=10),
+        replace(initial[3], status="completed"),
+    ])
+    app.history_store = m3u8_desktop_app.TaskStore(tmp_path / "history.json")
+    app.history_records = app._load_history()
+    app._queue_entries = []
+    app.url_var.set("https://example.test/unrelated")
+    app.access_code_var.set("irrelevant")
+    app.referer_var.set("https://example.test/other")
+    calls = []
+
+    def attempt(factory, candidate, output):
+        assert factory.preferences == prefs and not factory.keep_cache and factory.concurrency == 3
+        assert not factory.referer_override and not factory.share_access_code
+        calls.append((candidate, output))
+        output.write_bytes(b"done")
+        return "completed", {"output": str(output)}
+
+    monkeypatch.setattr(app, "_run_download_attempt", attempt)
+    with patch.object(m3u8_desktop_app, "discover_candidates", return_value=list(reversed(candidates))) as discover:
+        if action == "filtered":
+            app.history_filter_var.set("需重试")
+        app._refresh_history()
+        if action == "selected":
+            app.history_tree.selection_set(*(initial[i].record_id for i in (0, 1, 3)))
+            app._sync_history_actions()
+            assert app.history_retry_button.cget("text") == "继续所选"
+            app.history_retry_button.invoke()
+        else:
+            assert app.history_all_button.cget("text") == "继续筛选结果 (2)"
+            app.history_all_button.invoke()
+        _finish_recovery(app)
+        discover.assert_called_once_with(candidates[0].source_url, access_code="")
+    assert calls == [(candidates[i], tmp_path / f"{i}.mp4") for i in (0, 1)]
+    records = {r.record_id: r for r in app._load_history()}
+    assert [records[r.record_id].status for r in initial] == ["completed", "completed", "interrupted", "completed"]
+    assert app.access_code_var.get() == "irrelevant"
+    assert len(records) == 4
+    app.referer_var.set("")
+
+
+def test_subtitle_only_repair_survives_restart_and_missing_track(desktop_ui, tmp_path, monkeypatch):
+    app = desktop_ui
+    output = tmp_path / "lecture.ts"
+    output.write_bytes(b"existing movie")
+    candidate = VideoCandidate("Lecture", "https://example.test/movie.m3u8", "https://example.test/source")
+    app._persist_queue([(candidate, output)], DownloadPreferences(subtitle_languages=("en",)))
+    app._handle_event("queue_item_started", {"candidate": candidate, "output": str(output)})
+    # Simulate losing the process before the subtitle request returns any terminal event.
+    app._handle_event("subtitles_started", {"output": str(output), "pending_subtitles": ("en",)})
+    app.history_store = m3u8_desktop_app.TaskStore(tmp_path / "history.json")
+    app.current_record_id = ""
+    app._queue_entries = []
+    monkeypatch.setattr(app, "_run_download_attempt", lambda *_: pytest.fail("must never transfer video"))
+    app.history_filter_var.set("待补字幕")
+    for retry in range(2):
+        app.history_records = app._load_history()
+        row, = app.history_records
+        assert row.status == "subtitle_pending" and row.pending_subtitles == ("en",)
+        assert row.progress == 100 and row.bytes_done == len(b"existing movie")
+        app._refresh_history()
+        app.history_tree.selection_set(row.record_id)
+        app._sync_history_actions()
+        assert app.history_retry_button.cget("text") == "补下载字幕"
+        if retry:
+            output.with_suffix(".en.vtt").write_bytes(b"WEBVTT\n\nCaption\n")
+        with patch.object(m3u8_desktop_app, "discover_candidates", return_value=[candidate]):
+            app.history_retry_button.invoke()
+            _finish_recovery(app)
+    finished, = app.history_store.load()
+    assert finished.status == "completed" and not finished.pending_subtitles
+    assert output.read_bytes() == b"existing movie"
+
+
+def test_bulk_recovery_reports_unusable_source_and_skips_existing_file(desktop_ui, tmp_path):
+    app = desktop_ui
+    _render_demo_candidates(app, 2)
+    app._persist_queue([(c, tmp_path / f"{i}.mp4") for i, c in enumerate(app.candidates)])
+    output = tmp_path / "0.mp4"
+    output.write_bytes(b"existing")
+    app.history_records = app._load_history()
+    app._refresh_history()
+    with patch.object(m3u8_desktop_app, "discover_candidates", return_value=[]) as discover:
+        app.history_all_button.invoke()
+        _finish_recovery(app)
+        assert discover.call_count == 1
+    records = {r.status: r for r in app.history_store.load()}
+    assert records["failed"].error_code == "no_match"
+    assert records["skipped"].error_code == "skipped"
+    assert output.read_bytes() == b"existing" and "跳过 1" in app.progress_detail_var.get()
+    assert app.history_all_button.cget("text") == "继续全部未完成 (1)"
+
+
 def test_positive_subsecond_eta_does_not_claim_zero_seconds():
     assert m3u8_desktop_app._format_eta(0.1) == "不到 1 秒"
+
+
+def test_quick_retry_never_redownloads_a_missing_subtitle_target(desktop_ui, tmp_path):
+    app = desktop_ui
+    _render_demo_candidates(app)
+    app._persist_queue([(app.candidates[0], tmp_path / "moved.ts")])
+    app.history_records = [replace(app.history_records[0], status="subtitle_pending", pending_subtitles=("en",))]
+    assert not app._unfinished_queue_entries()
+
+
+def test_invalid_archived_output_does_not_block_other_target(tmp_path):
+    candidate = VideoCandidate("Clip", "https://example.test/item.mp4", "https://example.test/", source_type="direct")
+    old = tmp_path / "old.mp4"
+    record = DownloadRecord("1", "Clip", "direct", candidate.source_url, "example.test", str(old),
+                            "completed", bytes_done=8, media_key=_candidate_media_key(candidate))
+    queue = [(candidate, tmp_path / "new.mp4")]
+    for content in (b"", b"short", b"complete"):
+        old.write_bytes(content)
+        assert _duplicate_queue_indices(queue, [record]) == ({0} if len(content) == 8 else set())
+        assert _duplicate_queue_indices([(candidate, old)], [record]) == {0}
+    assert not _duplicate_queue_indices(queue, [replace(record, output_path=str(tmp_path))])
+
+
+def test_failed_enqueue_does_not_reuse_history_id(desktop_ui):
+    app = desktop_ui
+    _render_demo_candidates(app)
+    with patch.object(app.history_store, "upsert_many", side_effect=OSError("disk full")) as save:
+        app._start_download(retry_id="original")
+        app.file_name_var.set("another.mp4")
+        app._start_download()
+    first, second = save.call_args_list
+    assert first.args[0][0].record_id == "original"
+    assert second.args[0][0].record_id != "original"
