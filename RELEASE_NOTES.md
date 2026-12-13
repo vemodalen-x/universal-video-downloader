@@ -1,6 +1,19 @@
-# Universal Video Downloader v1.3.0
+# Universal Video Downloader v1.4.0 (Windows preview)
 
-## Install
+This branch is a local trial, not a published release. Close the previous version first.
+Run `UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe` as the current user.
+The installer is not Authenticode-signed. A new task library opens at launch.
+Use **新建下载** to add media, or select unfinished tasks and resume them in order.
+Subtitle-only retries require the original video at its saved location.
+
+On first start, the app imports the legacy JSON history into SQLite and keeps the
+original and backup intact. If import fails, repair the old history and restart.
+The old and new versions do not synchronize subsequent changes. Do not run them
+against the same outputs at the same time.
+
+## Previous version: v1.3.0
+
+### Install
 
 | Platform | Artifact | Install |
 | --- | --- | --- |
@@ -11,7 +24,7 @@
 
 Check `SHA256SUMS-v1.3.0.txt` before installing. Windows builds are not Authenticode-signed and may show an unknown-publisher warning. FFmpeg on PATH is optional, but required for workflows that merge independent tracks or embed subtitles.
 
-## Changes
+### Changes
 
 - More reliable HTTP range validation, cached HLS resume, and sequential retries; before reusing verified segments, the downloader confirms the rendition and layout.
 - Browser handoff keeps the original page as task history. Available public WebVTT captions can be saved separately.

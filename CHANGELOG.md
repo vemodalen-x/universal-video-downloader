@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.4.0 (Windows preview)
+
+- Open the task library first, with a status sidebar, searchable virtualized rows, inline actions and a shared transfer bar.
+- Show output preferences before analysis and media choices only after discovery. Respect reduced motion when changing views.
+- Bundle local Lucide icons and their license. Reject SQLite task histories and related sidecars in release scans.
+
+- Import legacy task history once into a local SQLite journal, retaining the original JSON and backup. Roll back failed imports for retry.
+- Retry transient discovery errors per item, refresh search scope on paste and reject incomplete historic copies during duplicate checks.
+- Resume selected or filtered unfinished tasks in enqueue order, including after a restart. Keep per-task settings and isolate share credentials by source.
+- Retry missing native HLS WebVTT sidecars without downloading the video again. Preserve files that appear during a native HLS or direct download.
+
 ## v1.3.0
 
 ### Desktop Release

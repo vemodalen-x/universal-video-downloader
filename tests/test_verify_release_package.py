@@ -76,7 +76,11 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
 @pytest.mark.parametrize("name, payload", [
     ("share_codes/cache.bin", b"synthetic"),
     ("user-screenshot.png", b"synthetic"),
+    ("private/desktop_ui.png", b"synthetic"),
     ("history.json", b"{}"),
+    ("history.sqlite3", b"synthetic"),
+    ("history.sqlite3-shm", b"synthetic"),
+    ("history.sqlite3-wal", b"synthetic"),
     ("settings.txt", _bearer_credential().encode()),
     ("settings.txt", _local_user_path().encode()),
     ("settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
@@ -88,6 +92,26 @@ def test_native_bundle_rejects_private_payloads(tmp_path, name, payload):
     file.write_bytes(payload)
     with pytest.raises(PackageScanError, match="forbidden data"):
         scan_native_bundle(tmp_path)
+
+
+def test_task_ui_assets_are_scoped_and_history_is_private(tmp_path):
+    source = Path(__file__).resolve().parents[1]
+    image = "assets/desktop_ui.png"
+    license_file = "assets/LUCIDE-LICENSE.txt"
+    assert scan_source_tree(source, [image, license_file]) == 2
+    data = (source / image).read_bytes()
+    archive = _write_package(tmp_path, extra_entries={"_internal/" + image: data})
+    scan_package(archive)
+    root = tmp_path / "package"
+    for parent in ("opt/downloader/_internal", "App.app/Contents/Resources"):
+        sheet = root / parent / image
+        sheet.parent.mkdir(parents=True)
+        sheet.write_bytes(data)
+    scan_native_bundle(root)
+    history = root / "history.sqlite3-wal"
+    history.write_bytes(b"test")
+    with pytest.raises(PackageScanError, match="local task history"):
+        scan_source_tree(root, [history.name])
 
 
 def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_path):

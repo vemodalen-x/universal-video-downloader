@@ -6,6 +6,7 @@ Universal Video Downloader includes or relies on open-source components. The pro
 | --- | --- | --- |
 | Python | PSF License | Runtime |
 | Tcl/Tk | BSD-style license | Desktop user interface |
+| Lucide 0.468.0 / Feather | ISC / MIT | Bundled desktop icons; see `assets/LUCIDE-LICENSE.txt` in the source tree or the packaged assets directory. |
 | yt-dlp | Unlicense | Public media extraction and download orchestration |
 | BaiduPCS-Go v4.0.2 | Apache-2.0 | User-authorized Baidu Netdisk share transfer and download connector |
 | curl_cffi / curl-impersonate | MIT | Browser TLS fingerprint-compatible HTTP transport for yt-dlp |

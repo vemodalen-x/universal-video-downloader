@@ -210,7 +210,7 @@ def test_interrupted_decrypted_segment_is_never_adopted_as_complete(monkeypatch,
     output = tmp_path / "video.ts"
     output.write_bytes(b"previous output")
     events = []
-    job = DownloadJob(playlist, output, retries=1, callback=lambda e, p: events.append(e))
+    job = DownloadJob(playlist, output, retries=1, callback=lambda e, p: events.append(e), overwrite_existing=True)
     final_segment = job._segment_path(playlist.segments[0])
     plaintext = b"complete decrypted segment"
     write_bytes = Path.write_bytes
@@ -1591,6 +1591,9 @@ def test_hls_vtt_sidecar_does_not_change_video_result(tmp_path, scripted_media_s
     job = DownloadJob(playlist, output, concurrency=1, subtitles=tracks, callback=lambda e, p: events.append((e, p)))
     job.run()
     assert events[-1][0] == "completed" and output.read_bytes() == b"video"
+    assert events[-1][1]["pending_subtitles"] == (() if valid else ("zh-hant",))
+    started = next(p for event, p in events if event == "subtitles_started")
+    assert started == {"output": str(output), "pending_subtitles": ("zh-hant",)}
     target = output.with_suffix(".zh-hant.vtt")
     if valid:
         assert target.read_bytes() == vtt
@@ -1598,6 +1601,45 @@ def test_hls_vtt_sidecar_does_not_change_video_result(tmp_path, scripted_media_s
         assert not target.exists()
         assert any(event == "log" and p.get("level") == "warning" for event, p in events)
     assert not list(tmp_path.glob(".*.part"))
+
+
+def test_repair_subtitles_preserves_existing_tracks_and_never_fetches_video(tmp_path, scripted_media_server):
+    url, replies, connections = scripted_media_server
+    output = tmp_path / "video.ts"
+    output.write_bytes(b"untouched")
+    vtt = b"WEBVTT\n\n00:00.000 --> 00:01.000\nCaption\n"
+    output.with_suffix(".en.vtt").write_bytes(b"WEBVTT\n\nOriginal\n")
+    output.with_suffix(".de.vtt").write_bytes(b"unrelated")
+    replies.append((200, {}, vtt))
+    tracks = tuple(m3u8_core.SubtitleTrack(lang, url=url) for lang in ("en", "de", "zh"))
+    pending = m3u8_core.save_hls_subtitles(output, tracks, {}, threading.Event())
+    assert pending == ("de",) and len(connections) == 1
+    assert output.with_suffix(".zh.vtt").read_bytes() == vtt
+    assert output.with_suffix(".de.vtt").read_bytes() == b"unrelated"
+    assert output.with_suffix(".en.vtt").read_bytes().endswith(b"Original\n")
+    assert output.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("backend", ["hls", "direct"])
+def test_concurrent_output_is_not_replaced_after_transfer(tmp_path, scripted_media_server, backend):
+    url, replies, _ = scripted_media_server
+    output = tmp_path / "video.ts"
+    replies.append((200, {}, b"new media"))
+    events = []
+
+    def callback(event, payload):
+        if event in {"combining", "started"}:
+            output.write_bytes(b"earlier media")
+        events.append((event, payload))
+
+    if backend == "hls":
+        playlist = parse_playlist(url, f"#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n").media
+        job = DownloadJob(playlist, output, concurrency=1, callback=callback)
+    else:
+        job = DirectDownloadJob(url, output, retries=0, callback=callback)
+    job.run()
+    assert output.read_bytes() == b"earlier media"
+    assert events[-1][0] == "fatal" and "同名" in events[-1][1]["message"]
 
 
 @pytest.mark.parametrize("first_status", [416, 206])
