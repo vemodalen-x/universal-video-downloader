@@ -1,6 +1,8 @@
 # Changelog
 
-## v1.4.0 (Windows preview)
+## v1.4.0
+
+- Ship a Windows x64 installer and portable ZIP, Linux amd64 DEB, and SHA-256 manifest. No macOS package in this version.
 
 - Open the task library first, with a status sidebar, searchable virtualized rows, inline actions and a shared transfer bar.
 - Show output preferences before analysis and media choices only after discovery. Respect reduced motion when changing views.

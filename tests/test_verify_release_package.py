@@ -637,7 +637,12 @@ def test_release_metadata_is_consistent() -> None:
     assert "pytest==9.1.1" in release_requirements
     assert "ruff==0.15.22" in release_requirements
     assert 'test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"' in release_workflow
-    assert all(runner in release_workflow for runner in ("windows-2022", "ubuntu-22.04", "macos-15", "macos-15-intel"))
+    assert 'python3 tools/release_plan.py >> "$GITHUB_OUTPUT"' in release_workflow
+    assert "fromJSON(needs.plan.outputs.matrix)" in release_workflow
+    assert "python3 tools/release_plan.py --verify release" in release_workflow
+    assert "Sign, notarize, and test macOS release" in release_workflow
+    assert "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8" in release_workflow
+    assert "subject-path: release/*" in release_workflow
     assert release_workflow.count("python -m pip install --require-hashes") == 2
     assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in release_workflow
     assert "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" in release_workflow

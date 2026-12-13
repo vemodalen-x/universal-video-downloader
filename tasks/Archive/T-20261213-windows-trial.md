@@ -1,7 +1,7 @@
 ---
 id: T-20261213-windows-trial
 risk: R1
-state: AcceptancePassed
+state: Archived
 scope_in: ["CHANGELOG.md","README.md","UniversalVideoDownloader.spec","m3u8_core.py","m3u8_desktop_app.py","tests/test_desktop_app.py","tests/test_m3u8_core.py","tests/test_verify_release_package.py","tools/verify_release_package.py","assets/LUCIDE-LICENSE.txt","assets/desktop_ui.png","desktop_ui.py","download_queue.py","download_store.py","tasks/T-20261213-download-center.md","tasks/T-20261213-task-workspace.md","tests/conftest.py","tests/test_desktop_ui.py","tests/test_download_queue.py","tests/test_download_store.py","tools/render_desktop_ui.cjs","tasks/T-20261213-windows-trial.md","tasks/Archive/T-20261213-download-center.md","tasks/Archive/T-20261213-task-workspace.md","assets/version_info.txt","assets/bridge_version_info.txt","browser_extension/manifest.json","RELEASE_NOTES.md","THIRD_PARTY_NOTICES.md","build/**","dist/**"]
 owning_chat: codex-20261213-windows-trial
 heartbeat: 2026-12-13
@@ -23,6 +23,8 @@ approved_commands: ["Build and install the local Windows trial, back up and upda
 - No main branch update, tag, public release, private user data or personal screenshots.
 
 ## Execution Log
+- 2026-12-13: Self-check confirmed 439 passing tests, one restricted symlink skip and installed payload verification.
+  Trial pushed as dbe3d2d. T-20261213-release-140 now covers the complete PR diff and release checks.
 - 2026-12-13: R1 integration review on the existing feature branch following both accepted phases.
 - User requested review, fixes, commit, push, Windows installer and desktop trial. Keep portable app intact.
 - Prior phases archived after confirming their passing receipts (418 and 430 passed respectively, one skipped each).

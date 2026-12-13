@@ -2,26 +2,28 @@
 
 把获准保存的课程或研究视频链接粘贴到桌面端，选择播放列表里的几节课、画质和可用字幕，即可按顺序下载。支持 HLS（m3u8）、视频直链和 yt-dlp 可解析的网页。
 
-**[下载最新已发布版本][latest]** · [v1.4.0 Windows 试用说明](RELEASE_NOTES.md) · [Windows v1.2.0 便携版][zip]
+**[Windows x64 安装包][setup]** · **[Linux amd64 DEB][deb]** · [Windows 便携 ZIP][zip] · [SHA-256][checksum] · [v1.4.0 说明][release]
 
-本分支为试用版，并非正式发布。升级前请关闭旧版。首次启动会将原任务记录导入本地 SQLite，保留原 JSON 和备份。新旧版本不再同步任务记录，请勿同时下载同一文件。
+升级前请关闭旧版。首次启动会将原任务记录导入本地 SQLite，保留原 JSON 和备份。新旧版本不再同步任务记录，请勿同时下载同一文件。
 
 **首次使用**
 
-1. 从 Release 页面选择已经发布的系统包并核对 SHA-256。Windows 可运行安装器或解压便携 ZIP；Ubuntu/Debian amd64 用 `apt` 安装 DEB；macOS 15+ 选择对应 CPU 架构的 DMG 并拖入“应用程序”。详见[安装说明](RELEASE_NOTES.md)。
-2. 开发版先点击“新建下载”。粘贴链接并点击“解析媒体”，选中需要的视频，确认保存目录、画质和字幕。
+1. 下载所需的安装包，按[安装说明](RELEASE_NOTES.md)核对 SHA-256。Windows 10/11 x64 可运行安装器或解压便携 ZIP；Ubuntu 22.04+ / Debian 12+ amd64 桌面环境用 `sudo apt install ./UniversalVideoDownloader-v1.4.0-linux-amd64.deb` 安装。
+2. 先点击“新建下载”。粘贴链接并点击“解析媒体”，选中需要的视频，确认保存目录、画质和字幕。
 3. 点击“开始下载”或“下载选中项”。需要合并独立的音视频流或嵌入字幕时，请先安装 FFmpeg 并将其加入 `PATH`。
 
 **English quick start.** Download and verify the Windows x64 ZIP, extract the entire folder, and run `UniversalVideoDownloader.exe`. Paste an authorized video or playlist URL, choose **解析媒体** (Analyze), select the items you need, then choose **下载选中项** (Download selected). The optional Chrome/Edge companion can send media from the current tab after you click its detection button.
 
-`main` 源码另含百度网盘授权分享、PikPak 公开分享和队列恢复改进。下文说明当前源码的完整功能。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
+v1.4.0 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
 
-[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.2.0/UniversalVideoDownloader-v1.2.0-windows-x64.zip
-[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.2.0/SHA256SUMS-v1.2.0.txt
-[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.2.0
+[setup]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe
+[deb]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-linux-amd64.deb
+[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-windows-x64.zip
+[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt
+[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.4.0
 [latest]: https://github.com/vemodalen-x/universal-video-downloader/releases/latest
 
-浏览器伴侣、随安装包提供的百度网盘连接器和加密提取码记忆目前仅支持 Windows。Linux 和 macOS 的 PikPak 分享可手动输入提取码。三平台的核心功能为媒体解析、下载、断点续传和本地历史任务恢复。
+浏览器伴侣、随安装包提供的百度网盘连接器和加密提取码记忆目前仅支持 Windows。Linux 和 macOS 的 PikPak 分享可手动输入提取码。核心功能为媒体解析、下载、断点续传和本地历史任务恢复。
 
 ## 源码功能
 
@@ -30,13 +32,13 @@
 - 解析 PikPak 公开分享中的视频和嵌套文件夹；受保护的分享可在高级选项中输入提取码。
 - 自动扫描网页源码和外链脚本中的 HLS/m3u8 地址。
 - 静态扫描没有结果时，自动切换到 `yt-dlp` 通用网页解析器。
-- Windows 包提供可选的 `curl_cffi` HTTP 兼容传输。Linux 和 macOS 包使用常规 HTTP 传输。
+- Windows 包提供可选的 `curl_cffi` HTTP 兼容传输。Linux 包使用常规 HTTP 传输。
 - 自动识别普通视频直链，例如 `.mp4`、`.webm`、`.mov`、`.mkv`、`.m4v`。
 - 使用 `yt-dlp` 支持 YouTube 视频解析、下载和音视频合并。
 - 提供 Chrome/Edge 浏览器伴侣：用户主动点击后检测当前标签页已经加载的公开 HLS、DASH 和视频直链，并发送到桌面端解析。
 - 支持 yt-dlp 播放列表展开、多选和顺序批量下载，单个失败不会中断剩余队列。
 - 媒体列表支持标题/来源关键词搜索和标题自然排序（第 2 项排在第 10 项之前）；只下载当前可见的选中项，执行顺序与列表一致。
-- 队列启动前原子保存全部待下载条目；停止或退出后，尚未轮到的项目也能在任务记录中找到。当前会话可一键重试未完成项，保留原路径和记录标识。开发版还支持重启后跨来源批量继续。
+- 队列启动前原子保存全部待下载条目；停止或退出后，尚未轮到的项目也能在任务记录中找到。当前会话可一键重试未完成项，保留原路径和记录标识。还支持重启后跨来源批量继续。
 - 提供最佳质量、最高 1080p、最高 720p 和较小文件四种下载策略。
 - 解析并展示可用格式的分辨率、帧率、HDR、音视频编码、码率、大小和协议。
 - 可选择人工字幕或自动字幕，输出 SRT、VTT、ASS，并在 FFmpeg 可用时嵌入视频。
@@ -54,7 +56,7 @@
 - 本地任务记录支持完成、失败、停止和异常退出后的状态恢复；选择失败、停止或中断记录后可直接点击“继续下载”。
 - 下载进度采用限频刷新、平滑速度和 ETA，长播放列表使用聚合状态块避免界面卡顿。
 - 准备、未知大小和封装阶段使用忙碌进度；已知进度平滑过渡，不超过实际报告值。暂停、停止和完成会停止动效，高级选项提供本次会话的“减少动效”开关。
-- 任务历史按行增量刷新，保留选中项和滚动位置；任务完成后记录实际输出格式、文件路径和大小。开发版使用 SQLite 事务写入本地历史。
+- 任务历史按行增量刷新，保留选中项和滚动位置；任务完成后记录实际输出格式、文件路径和大小。使用 SQLite 事务写入本地历史。
 - 日志和历史记录会移除 URL 用户信息、查询参数、临时签名及常见 Token 字段。
 - 使用适配 Windows 16/32/64/256px 的专业品牌图标，窗口、EXE 与桌面快捷方式保持一致。
 - 可保留本地缓存，便于下载中断后继续。
@@ -73,7 +75,7 @@
 | DASH / MPD | 部分支持 | yt-dlp 能识别的公开资源可下载，尚无原生 MPD 解析器 |
 | DRM 内容 | 不支持 | 不绕过 Widevine、FairPlay、PlayReady 等 DRM |
 
-## 安装运行
+## 从源码运行
 
 建议使用 Python 3.11 或更高版本。当前代码也可在 Python 3.10 下运行，但 `yt-dlp` 已提示未来会逐步弃用 Python 3.10。
 
@@ -90,7 +92,7 @@ python m3u8_desktop_app.py
 
 ## 使用流程
 
-开发版默认打开下载中心，左侧显示不同状态的任务数量。右侧可按文件名、来源或保存位置搜索，筛选按钮提供更细的状态分类。单击任务查看保存路径和失败原因，双击任务正文可打开所在文件夹。按 `Ctrl+N` 新建，`Ctrl+F` 搜索（macOS 使用 `Command`）。下载期间可以切换页面，底栏保留当前文件、进度及可用控制，点击定位图标返回当前任务。开启“下载设置 → 减少动效”可关闭页面过渡与进度插值。
+默认打开下载中心，左侧显示不同状态的任务数量。右侧可按文件名、来源或保存位置搜索，筛选按钮提供更细的状态分类。单击任务查看保存路径和失败原因，双击任务正文可打开所在文件夹。按 `Ctrl+N` 新建，`Ctrl+F` 搜索（macOS 使用 `Command`）。下载期间可以切换页面，底栏保留当前文件、进度及可用控制，点击定位图标返回当前任务。开启“下载设置 → 减少动效”可关闭页面过渡与进度插值。
 
 1. 点击“新建下载”，在“媒体链接”中粘贴视频页面 URL、百度网盘分享、PikPak 分享、`.m3u8`、普通视频直链或 YouTube 链接。
 2. 点击“解析媒体”，客户端会按专用 yt-dlp 提取器、静态扫描、HLS 解析和通用提取器查找媒体。
@@ -108,7 +110,7 @@ python m3u8_desktop_app.py
 
 停止或部分失败后，可在“活动日志”页点击“重试未完成”，继续本次队列中失败或尚未开始的文件。更换来源后该快捷队列会清空，任务记录仍保留。
 
-### 重启后继续下载（开发版）
+### 重启后继续下载
 
 1. 在侧栏选择“未完成”。用 `Ctrl` 或 `Shift` 多选后点击“继续所选”，或搜索、按状态筛选后点击“继续筛选结果”。在“全部任务”中清空搜索后，“继续全部未完成”会处理所有可重试记录。打开应用不会自动联网恢复任务。
 2. 新任务按原入队顺序逐项恢复，沿用原保存位置、画质、字幕偏好、并发数和缓存选项。旧版记录没有完整的队列顺序和偏好，批量恢复时按旧记录的更新时间排序，使用默认设置。
@@ -137,13 +139,13 @@ HLS 下载期间可用“合并部分”导出已完整下载的分片，生成�
 
 ## 本地数据与隐私
 
-开发版任务记录保存在本机的 `history.sqlite3`，默认位置：
+任务记录保存在本机的 `history.sqlite3`，默认位置：
 
 - Windows：`%LOCALAPPDATA%\UniversalVideoDownloader\history.sqlite3`
 - Linux：`$XDG_STATE_HOME/UniversalVideoDownloader/history.sqlite3`，未设置时使用 `~/.local/state/UniversalVideoDownloader/`。
 - macOS：`~/Library/Application Support/UniversalVideoDownloader/history.sqlite3`
 
-首次启动开发版时，自动导入同目录的旧版 `history.json`（损坏时尝试 `history.json.bak`），不改写原文件。旧文件不会同步后续变更。数据库默认保留最近 2000 条完成或跳过记录，未完成任务不受此限制。点击清除图标并确认后，客户端会清除所有已完成和已跳过的记录。此操作只清理数据库记录，不删除视频、字幕或旧版历史。
+首次启动时，自动导入同目录的旧版 `history.json`（损坏时尝试 `history.json.bak`），不改写原文件。旧文件不会同步后续变更。数据库默认保留最近 2000 条完成或跳过记录，未完成任务不受此限制。点击清除图标并确认后，客户端会清除所有已完成和已跳过的记录。此操作只清理数据库记录，不删除视频、字幕或旧版历史。
 
 来源地址写入前会移除用户名、密码、查询参数和片段；YouTube 使用不含查询参数的规范视频 ID 路径。重复检测只保存由脱敏来源或稳定媒体标识生成的 SHA-256 指纹，不保存原始签名链接。错误日志会隐藏常见 Cookie、Authorization、Token 与签名字段。提取码不写入候选、历史或日志。输出文件路径会保留，以便从客户端打开保存目录。应用不会把任务历史上传到服务器。
 
@@ -180,12 +182,12 @@ HLS 下载期间可用“合并部分”导出已完整下载的分片，生成�
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Windows 构建固定依赖版本和 SHA-256，并校验 BaiduPCS-Go v4.0.2 下载内容。Linux 和 macOS 使用独立的带哈希依赖锁。三平台使用对应的 GitHub Runner 构建、检查安装产物与测试应用启动。详见[发行维护说明](packaging/README.md)。Windows 构建脚本生成：
+Windows 构建固定依赖版本和 SHA-256，并校验 BaiduPCS-Go v4.0.2 下载内容。Linux 和 macOS 使用独立的带哈希依赖锁。本次 Windows 和 Linux 使用对应的 GitHub Runner 构建、检查安装产物与测试应用启动。详见[发行维护说明](packaging/README.md)。Windows 构建脚本生成：
 
 ```text
 dist\UniversalVideoDownloader\UniversalVideoDownloader.exe
-dist\UniversalVideoDownloader-v1.2.0-windows-x64.zip
-dist\SHA256SUMS-v1.2.0.txt
+dist\UniversalVideoDownloader-v1.4.0-windows-x64.zip
+dist\SHA256SUMS-v1.4.0.txt
 ```
 
 当前版本会把图标和 `yt-dlp` 一起打入 exe。若需要更稳定的 YouTube 音视频合并，请确保系统 PATH 中可访问 `ffmpeg`。
@@ -199,8 +201,8 @@ dist\SHA256SUMS-v1.2.0.txt
 下载 Release 后可在 PowerShell 中验证：
 
 ```powershell
-Get-FileHash .\UniversalVideoDownloader-v1.2.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS-v1.2.0.txt
+Get-FileHash .\UniversalVideoDownloader-v1.4.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS-v1.4.0.txt
 ```
 
 当前便携 EXE 未使用商业代码签名证书，Windows SmartScreen 可能显示“未知发布者”。请只从本仓库 Release 页面下载并核对 SHA-256；不要从第三方转载站获取可执行文件。

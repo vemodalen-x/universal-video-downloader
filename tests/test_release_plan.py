@@ -1,0 +1,82 @@
+"""Exercise the publish policy with synthetic, non-distributable fixtures."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from tools.release_plan import matrix, release_tag, write_checksums
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TAG = "v1.4.0"
+PACKAGES = (
+    "UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe",
+    "UniversalVideoDownloader-v1.4.0-windows-x64.zip",
+    "UniversalVideoDownloader-v1.4.0-linux-amd64.deb",
+)
+
+
+def test_previews_and_tags_use_same_builders(monkeypatch):
+    monkeypatch.setenv("GITHUB_REF_TYPE", "branch")
+    output = subprocess.check_output([sys.executable, str(ROOT / "tools/release_plan.py")], text=True)
+    key, _, data = output.strip().partition("=")
+    version = json.loads((ROOT / "browser_extension/manifest.json").read_text(encoding="utf-8"))["version"]
+    assert key == "matrix" and json.loads(data) == matrix(release_tag(version, "v" + version))
+    assert matrix(TAG) == [{"runner": "windows-2022", "platform": "windows-x64"},
+                           {"runner": "ubuntu-22.04", "platform": "linux-amd64"}]
+
+
+@pytest.mark.parametrize("version,ref", [("1.4.0", "v1.3.0"), ("1.4.0", "v1.4.0-rc1"), ("../bad", None)])
+def test_wrong_tag_cannot_dispatch(version, ref):
+    with pytest.raises(ValueError):
+        release_tag(version, ref)
+
+
+def test_other_versions_still_require_both_mac_packages(tmp_path):
+    tag = "v1.4.1"
+    assert matrix(tag)[2:] == [{"runner": "macos-15", "platform": "macos-arm64"},
+                              {"runner": "macos-15-intel", "platform": "macos-x86_64"}]
+    for name in PACKAGES:
+        (tmp_path / name.replace(TAG, tag)).write_bytes(b"fixture")
+    for arch in ("arm64", "x86_64"):
+        with pytest.raises(ValueError):
+            write_checksums(tmp_path, tag)
+        (tmp_path / f"UniversalVideoDownloader-{tag}-macos-{arch}.dmg").write_bytes(b"fixture")
+    write_checksums(tmp_path, tag)
+    assert len((tmp_path / f"SHA256SUMS-{tag}.txt").read_text().splitlines()) == 5
+
+
+@pytest.mark.parametrize("case", ["missing", "renamed", "wrong_case", "extra", "empty", "directory", "valid"])
+def test_exact_inventory_and_linked_hashes(tmp_path, case):
+    for name in PACKAGES:
+        (tmp_path / name).write_bytes(name.encode())
+    first = tmp_path / PACKAGES[0]
+    if case in {"missing", "renamed", "wrong_case", "directory"}:
+        first.unlink()
+    if case == "wrong_case":
+        first.with_suffix(".EXE").write_bytes(b"fixture")
+    if case in {"renamed", "extra"}:
+        (tmp_path / "capture.png").write_bytes(b"fixture")
+    if case == "empty":
+        first.write_bytes(b"")
+    if case == "directory":
+        first.mkdir()
+    sums = tmp_path / "SHA256SUMS-v1.4.0.txt"
+    if case != "valid":
+        with pytest.raises(ValueError):
+            write_checksums(tmp_path, TAG)
+        assert not sums.exists()
+        return
+    write_checksums(tmp_path, TAG)
+    assert sums.read_bytes() == "".join(
+        f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in PACKAGES
+    ).encode()
+    if json.loads((ROOT / "browser_extension/manifest.json").read_text(encoding="utf-8"))["version"] == TAG[1:]:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+        for name in (*PACKAGES, sums.name):
+            assert f"/releases/download/{TAG}/{name}" in readme and name in notes
