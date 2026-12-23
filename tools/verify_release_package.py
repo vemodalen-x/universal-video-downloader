@@ -71,6 +71,7 @@ FORBIDDEN_ENTRY = re.compile(
     r"(?:cookies?|history|local state)(?:(?:-(?:journal|wal|shm))|(?:\.(?:sqlite|txt|json)(?:-(?:journal|wal|shm))?))?$|"
     r"cookies?(?:\.(?:sqlite|txt|json)(?:[.-].*)?|$)|"
     r"history(?:\.(?:sqlite3?|json)(?:[.-].*)?|$)|local state$|"
+    r"history\.queue-lock(?:[.-][^/]*)?(?:/|$)|"
     r"download_history(?:/|$)|.*\.(?:part|log)$)"
 )
 SECRET_MARKER = re.compile(
@@ -492,7 +493,7 @@ def scan_source_tree(root: Path, tracked_files: Iterable[str] | None = None) -> 
         path = root / relative_name
         if not path.is_file():
             continue
-        if re.fullmatch(r"history\.(?:sqlite3?|json)(?:[.-].*)?", path.name, re.I):
+        if re.fullmatch(r"history\.(?:sqlite3?|json|queue-lock)(?:[.-].*)?", path.name, re.I):
             raise PackageScanError(f"Source contains local task history: {normalized}")
         if _is_unapproved_image(normalized, SOURCE_APPROVED_IMAGES):
             unapproved_images.append(normalized)

@@ -2,25 +2,25 @@
 
 把获准保存的课程或研究视频链接粘贴到桌面端，选择播放列表里的几节课、画质和可用字幕，即可按顺序下载。支持 HLS（m3u8）、视频直链和 yt-dlp 可解析的网页。
 
-**[Windows x64 安装包][setup]** · **[Linux amd64 DEB][deb]** · [Windows 便携 ZIP][zip] · [SHA-256][checksum] · [v1.4.0 说明][release]
+**[Windows x64 安装包][setup]** · **[Linux amd64 DEB][deb]** · [Windows 便携 ZIP][zip] · [SHA-256][checksum] · [v1.4.1 说明][release]
 
 升级前请关闭旧版。首次启动会将原任务记录导入本地 SQLite，保留原 JSON 和备份。新旧版本不再同步任务记录，请勿同时下载同一文件。
 
 **首次使用**
 
-1. 下载所需的安装包，按[安装说明](RELEASE_NOTES.md)核对 SHA-256。Windows 10/11 x64 可运行安装器或解压便携 ZIP；Ubuntu 22.04+ / Debian 12+ amd64 桌面环境用 `sudo apt install ./UniversalVideoDownloader-v1.4.0-linux-amd64.deb` 安装。
+1. 下载所需的安装包，按[安装说明](RELEASE_NOTES.md)核对 SHA-256。Windows 10/11 x64 可运行安装器或解压便携 ZIP；Ubuntu 22.04+ / Debian 12+ amd64 桌面环境用 `sudo apt install ./UniversalVideoDownloader-v1.4.1-linux-amd64.deb` 安装。
 2. 先点击“新建下载”。粘贴链接并点击“解析媒体”，选中需要的视频，确认保存目录、画质和字幕。
 3. 点击“开始下载”或“下载选中项”。需要合并独立的音视频流或嵌入字幕时，请先安装 FFmpeg 并将其加入 `PATH`。
 
 **English quick start.** Download and verify the Windows x64 ZIP, extract the entire folder, and run `UniversalVideoDownloader.exe`. Paste an authorized video or playlist URL, choose **解析媒体** (Analyze), select the items you need, then choose **下载选中项** (Download selected). The optional Chrome/Edge companion can send media from the current tab after you click its detection button.
 
-v1.4.0 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
+v1.4.1 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
 
-[setup]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe
-[deb]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-linux-amd64.deb
-[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/UniversalVideoDownloader-v1.4.0-windows-x64.zip
-[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt
-[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.4.0
+[setup]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.1/UniversalVideoDownloader-v1.4.1-windows-x64-setup.exe
+[deb]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.1/UniversalVideoDownloader-v1.4.1-linux-amd64.deb
+[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.1/UniversalVideoDownloader-v1.4.1-windows-x64.zip
+[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.1/SHA256SUMS-v1.4.1.txt
+[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.4.1
 [latest]: https://github.com/vemodalen-x/universal-video-downloader/releases/latest
 
 浏览器伴侣、随安装包提供的百度网盘连接器和加密提取码记忆目前仅支持 Windows。Linux 和 macOS 的 PikPak 分享可手动输入提取码。核心功能为媒体解析、下载、断点续传和本地历史任务恢复。
@@ -194,8 +194,8 @@ Windows 构建固定依赖版本和 SHA-256，并校验 BaiduPCS-Go v4.0.2 下�
 
 ```text
 dist\UniversalVideoDownloader\UniversalVideoDownloader.exe
-dist\UniversalVideoDownloader-v1.4.0-windows-x64.zip
-dist\SHA256SUMS-v1.4.0.txt
+dist\UniversalVideoDownloader-v1.4.1-windows-x64.zip
+dist\SHA256SUMS-v1.4.1.txt
 ```
 
 当前版本会把图标和 `yt-dlp` 一起打入 exe。若需要更稳定的 YouTube 音视频合并，请确保系统 PATH 中可访问 `ffmpeg`。
@@ -209,8 +209,8 @@ dist\SHA256SUMS-v1.4.0.txt
 下载 Release 后可在 PowerShell 中验证：
 
 ```powershell
-Get-FileHash .\UniversalVideoDownloader-v1.4.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS-v1.4.0.txt
+Get-FileHash .\UniversalVideoDownloader-v1.4.1-windows-x64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS-v1.4.1.txt
 ```
 
 当前便携 EXE 未使用商业代码签名证书，Windows SmartScreen 可能显示“未知发布者”。请只从本仓库 Release 页面下载并核对 SHA-256；不要从第三方转载站获取可执行文件。
