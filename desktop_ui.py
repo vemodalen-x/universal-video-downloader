@@ -593,7 +593,7 @@ class TaskList(tk.Canvas):
             "completed": "#188254", "failed": "#CE3742", "paused": "#A46008", "subtitle_pending": "#A46008",
             "downloading": BLUE, "preparing": BLUE,
         }.get(row.status, MUTED)
-        status = self.status_label(row.status)
+        status = self.status_label(row)
         self.create_text(x, y + 30, text=status, font=self.small_font, fill=color, anchor="w", tags=tag)
         terminal = row.status in {"completed", "skipped"}
         if terminal:

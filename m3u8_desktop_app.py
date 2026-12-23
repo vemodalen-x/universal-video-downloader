@@ -154,7 +154,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         )
         self.candidates: list[VideoCandidate] = []
         self.current_job: _BackendJob | None = None
-        self._ready_job_id = None
+        self._ready_job = None
+        self._queue_token = object()
+        self._queue_index = 0
+        self._defer_request: threading.Event | None = None
         self.current_candidate: VideoCandidate | None = None
         self.current_record_id = ""
         self.pending_history_retry: DownloadRecord | None = None
@@ -181,6 +184,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._progress_paused = False
         self._queue_entries: list[tuple[VideoCandidate, Path, str]] = []
         self._running_history_ids: set[str] = set()
+        self._recent_batch_ids: tuple[str, ...] = ()
+        self._batch_view: tuple[str, ...] = ()
         self._queue_source = ""
         self._queue_requires_code = False
 
@@ -333,7 +338,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _update_navigation(self):
         view = self.main_notebook.select()
         for key, (btn, badge, icon) in self.nav.items():
-            active = view == self.history_tab and self.history_filter_var.get() == key
+            active = view == self.history_tab and not self._batch_view and self.history_filter_var.get() == key
             btn.configure(style="Selected.TButton" if active else "Rail.TButton",
                           image=self.theme.icon(icon, "blue" if active else "ink"))
             badge.configure(bg="#DFECFF" if active else RAIL, fg=BLUE if active else MUTED)
@@ -341,9 +346,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.log_button.configure(style="Selected.TButton" if logging else "Rail.TButton",
                                   image=self.theme.icon("scroll-text", "blue" if logging else "ink"))
 
-    def _show_tasks(self, key="全部状态", *, reset=False):
+    def _show_tasks(self, key="全部状态", *, reset=False, batch=()):
         """Change scope without carrying a hidden selection into the next command. @codex-comment"""
-        changed = self.history_filter_var.get() != key
+        changed = self.history_filter_var.get() != key or batch != self._batch_view
+        self._batch_view = batch
         self.history_filter_var.set(key)
         if reset:
             self.history_search.delete(0, tk.END)
@@ -615,8 +621,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
                                        style="Compact.TButton", command=self._toggle_pause, state=tk.DISABLED)
         self.pause_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.stop_button = ttk.Button(controls, text="停止", image=self.theme.icon("square", "red"),
-                                      style="CompactDanger.TButton", command=self._stop_download, state=tk.DISABLED)
+                                      style="CompactDanger.TButton", command=self._request_stop, state=tk.DISABLED)
         self.stop_button.grid(row=0, column=1, sticky="ew")
+        self.stop_menu = tk.Menu(self.stop_button, tearoff=False)
         self.partial_button = ttk.Button(controls, text="合并部分", style="Compact.TButton",
                                          command=self._combine_partial, state=tk.DISABLED)
         self.partial_button.grid(row=0, column=2, sticky="ew", padx=(6, 0))
@@ -757,19 +764,21 @@ class UniversalVideoDownloaderApp(tk.Tk):
         actions.columnconfigure(0, weight=1)
         self.history_summary_label = ttk.Label(actions, textvariable=self.history_summary_var, style="Count.TLabel")
         self.history_summary_label.grid(row=0, column=0, sticky="w")
+        self.batch_button = ttk.Button(actions, style="Link.TButton", command=self._toggle_batch_view)
+        self.batch_button.grid(row=0, column=1, padx=(6, 4))
         self.filter_button = ttk.Button(actions, image=self.theme.icon("list-filter"), style="Icon.TButton",
                                         command=self._show_status_menu)
-        self.filter_button.grid(row=0, column=2, padx=(0, 6))
+        self.filter_button.grid(row=0, column=3, padx=(0, 6))
         tooltip(self.filter_button, "按任务状态筛选")
         self.status_menu = tk.Menu(self.filter_button, tearoff=False)
-        for label in ("全部状态", "排队中", "准备中", "下载中", "已暂停", "已停止", "已中断", "需重试", "待补字幕", "已完成", "已跳过"):
-            self.status_menu.add_command(label=label, command=partial(self._show_tasks, label))
+        for label in ("全部状态", "排队中", "准备中", "下载中", "已暂停", "已暂缓", "已停止", "已中断", "需重试", "待补字幕", "已完成", "已跳过"):
+            self.status_menu.add_command(label=label, command=lambda key=label: self._show_tasks(key, batch=self._batch_view))
         self.history_all_button = ttk.Button(actions, style="Link.TButton", image=self.theme.icon("play", "blue"),
                                              command=self._retry_visible_history, state=tk.DISABLED)
-        self.history_all_button.grid(row=0, column=1, padx=(6, 10))
+        self.history_all_button.grid(row=0, column=2, padx=(6, 10))
         self.history_clear_button = ttk.Button(actions, image=self.theme.icon("trash-2"), style="Icon.TButton",
                                                command=self._show_history_clear_menu)
-        self.history_clear_button.grid(row=0, column=3)
+        self.history_clear_button.grid(row=0, column=4)
         tooltip(self.history_clear_button, "清理任务记录")
         self.history_clear_menu = tk.Menu(self.history_clear_button, tearoff=False)
         self.history_context_menu = tk.Menu(tab, tearoff=False)
@@ -780,7 +789,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.history_line = tk.Frame(listing, bg=LINE, height=1)
         self.history_line.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.history_tree = TaskList(listing, self.theme, self._sync_history_actions, self._task_action,
-                                     _history_status_label, _history_type_label, _format_size)
+                                     _history_record_label, _history_type_label, _format_size)
         self.history_tree.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(listing, orient="vertical", command=self.history_tree.scroll)
         scroll.grid(row=1, column=1, sticky="ns")
@@ -818,10 +827,19 @@ class UniversalVideoDownloaderApp(tk.Tk):
         trigger = self.filter_button
         self.status_menu.tk_popup(trigger.winfo_rootx(), trigger.winfo_rooty() + trigger.winfo_height())
 
+    def _toggle_batch_view(self):
+        self._show_tasks(reset=True, batch=() if self._batch_view else self._recent_batch_ids)
+
+    def _original_batch(self, record: DownloadRecord) -> tuple[str, ...]:
+        if not record.batch_id:
+            return ()
+        group = [row for row in self.history_records if row.batch_id == record.batch_id]
+        return tuple(row.record_id for row in sorted(group, key=lambda row: row.batch_index))
+
     def _locate_current(self):
         if not self.current_record_id:
             return
-        self._show_tasks(reset=True)
+        self._show_tasks(reset=True, batch=self._batch_view if self.current_record_id in self._batch_view else ())
         self.history_tree.selection_set(self.current_record_id)
         self.history_tree.see(self.current_record_id)
 
@@ -1163,13 +1181,19 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _begin_queue(self, total: int, *, recovery: list[DownloadRecord] | None = None) -> None:
         # A recovery worker may be about to process rows still labelled as failed.
-        self._running_history_ids = (
-            {r.record_id for r in recovery} if recovery is not None else {entry[2] for entry in self._queue_entries}
-        )
+        ids = (tuple(r.record_id for r in recovery) if recovery is not None
+               else tuple(entry[2] for entry in self._queue_entries))
+        self._running_history_ids = set(ids)
+        if len(ids) > 1:
+            self._recent_batch_ids = ids
         self.current_candidate = None
         self.current_record_id = ""
         self.current_job = None
         self.queue_total = total
+        self._queue_token = object()
+        self._queue_index = 0
+        self._ready_job = self._defer_request = None
+        self.stop_button.configure(text="停止…" if total > 1 else "停止")
         self.queue_completed = 0
         self.queue_failed = 0
         self.queue_stop_event.clear()
@@ -1180,7 +1204,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self.notice_title.cget("text") in {"解析完成", "播放列表解析完成", "继续下载"}:
             self._hide_notice()
         self._set_downloading_state(True)
-        self._show_tasks(reset=True)
+        keep_scope = self._batch_view and self._running_history_ids.issubset(self._batch_view)
+        self._show_tasks(reset=True, batch=self._batch_view if keep_scope else ())
         self._draw_segments(0)
         self._set_progress_value(0, animate=False)
         self._set_progress_busy(True)
@@ -1361,6 +1386,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if self.queue_stop_event.is_set():
             return "stopped", {}
         outcome = ("failed", {"error": "媒体下载未完成"})
+        # Control callbacks can arrive after the worker has advanced to another job.
+        defer_request = threading.Event()
 
         def receive(event: str, payload: dict) -> None:
             nonlocal outcome
@@ -1374,6 +1401,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 outcome = "stopped", {}
             elif event in {"failed", "fatal"}:
                 outcome = "failed", {"error": payload.get("error") or payload.get("message") or "媒体下载未完成"}
+            elif event in {"paused", "resumed", "stopping"}:
+                self._core_callback(event, {**payload, "attempt_token": defer_request})
             else:
                 self._core_callback(event, payload)
 
@@ -1383,24 +1412,73 @@ class UniversalVideoDownloaderApp(tk.Tk):
             if self.queue_stop_event.is_set():
                 job.stop()
                 return "stopped", {}
-            self.event_buffer.put("job_ready", {"job": job})
+            self.event_buffer.put("job_ready", {"job": job, "defer_request": defer_request})
             job.run()
-            return outcome
         except Exception as exc:
-            return "failed", {"error": exc}
+            outcome = "failed", {"error": exc}
         finally:
             self.current_job = None
+        if defer_request.is_set() and outcome[0] in {"failed", "stopped"}:
+            return ("stopped", {}) if self.queue_stop_event.is_set() else ("deferred", {})
+        return outcome
 
     def _toggle_pause(self) -> None:
         job = self.current_job
         # The worker can switch jobs before Tk receives the next job_ready or pause event.
-        if (not job or id(job) != self._ready_job_id or self.queue_stop_event.is_set()
+        if (not job or job is not self._ready_job or self.queue_stop_event.is_set()
                 or self.pause_button.instate(["disabled"]) or job.pause_event.is_set() == self._progress_paused):
             return
         if self._progress_paused:
             job.resume()
         else:
             job.pause()
+
+    def _can_defer(self, request: threading.Event | None) -> bool:
+        return (
+            self.is_downloading and 0 < self._queue_index < self.queue_total
+            and request is not None and request is self._defer_request and not request.is_set()
+            and self._ready_job is not None and self.current_job is self._ready_job
+            and not self.queue_stop_event.is_set()
+        )
+
+    def _defer_current(self, request: threading.Event | None) -> None:
+        job = self.current_job
+        if job is None or request is None or not self._can_defer(request):
+            return
+        request.set()
+        self.pause_button.configure(state=tk.DISABLED)
+        self.partial_button.configure(state=tk.DISABLED)
+        self.status_var.set("正在暂缓当前项")
+        job.stop()
+
+    def _stop_target(self):
+        return self._queue_token, self._queue_index, self.current_record_id, id(self.current_job), self._defer_request
+
+    def _confirm_stop(self, target) -> None:
+        def active():
+            return self.is_downloading and not self.queue_stop_event.is_set() and target == self._stop_target()
+
+        if active() and messagebox.askyesno(
+            "停止下载", "停止当前下载和后续排队任务？已下载的文件及续传缓存会保留。",
+            default=messagebox.NO, parent=self,
+        ) and active():
+            self._stop_download()
+
+    def _request_stop(self) -> None:
+        if self.queue_total <= 1:
+            self._stop_download()
+            return
+        request = self._defer_request
+        menu = self.stop_menu
+        menu.delete(0, tk.END)
+        menu.add_command(
+            label="暂缓当前项，继续下一项", command=partial(self._defer_current, request),
+            state=tk.NORMAL if self._can_defer(request) else tk.DISABLED,
+        )
+        menu.add_separator()
+        menu.add_command(label="停止整个队列…", command=partial(self._confirm_stop, self._stop_target()))
+        button = self.stop_button
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
 
     def _stop_download(self) -> None:
         self.queue_stop_event.set()
@@ -1430,6 +1508,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _sync_partial_button(self) -> None:
         supported = self.is_downloading and isinstance(self.current_job, DownloadJob) and not self.queue_stop_event.is_set()
+        if supported and self._defer_request and self._defer_request.is_set():
+            supported = False
         self.partial_button.configure(
             state=tk.NORMAL if supported and self.partial_export_job is None else tk.DISABLED,
             text="正在导出" if self.partial_export_job is not None else "合并部分",
@@ -1871,6 +1951,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.is_downloading = active
         if not active:
             self._running_history_ids = set()
+            self._ready_job = self._defer_request = None
             if self.__dict__.get("_history_changes") is None:
                 self.history_store.release_queue()
         if hasattr(self, "dock"):
@@ -1924,6 +2005,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _handle_event(self, event: str, payload: dict) -> None:
         """Apply coalesced worker events and clear in-memory share codes at terminal states. @codex-comment"""
 
+        if "attempt_token" in payload and payload["attempt_token"] is not self._defer_request:
+            return
+        if event in {"queue_resolving", "queue_item_started", "queue_item_retry", "subtitles_started"}:
+            self._ready_job = self._defer_request = None
+
         if event == "analysis_done":
             self._on_analysis_done(payload["candidates"])
         elif event == "analysis_error":
@@ -1971,9 +2057,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("warning", "浏览器伴侣注册失败", str(payload.get("error", "请检查便携包是否完整。")))
         elif event == "job_ready":
             if payload["job"] is self.current_job and not self.queue_stop_event.is_set():
-                self._ready_job_id = id(self.current_job)
+                self._ready_job = payload["job"]
+                self._defer_request = payload.get("defer_request")
                 self._set_downloading_state(True)
         elif event == "queue_resolving":
+            self._queue_index = int(payload["index"])
             self.current_candidate = None
             self.current_record_id = ""
             self.active_name.configure(text=payload["title"])
@@ -2000,6 +2088,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             output_path = Path(payload["output"])
             self.current_candidate = candidate
             index = int(payload.get("index", 1))
+            self._queue_index = index
             entry = self._queue_entries[index - 1] if 0 < index <= len(self._queue_entries) else None
             self.current_record_id = (
                 payload.get("record_id") or (entry[2] if entry and entry[1] == output_path else "")
@@ -2071,6 +2160,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 self.access_code_var.set("")
             self._history_update(status="failed", error=error, force=True)
             self._log(f"下载失败：{error.message}", "error")
+        elif event == "queue_item_deferred":
+            error = UserFacingError("deferred", "已暂缓", "已暂缓此项，可稍后继续下载。", "继续下载")
+            self._history_update(status="stopped", error=error, force=True)
+            self._log("已暂缓当前项，继续处理队列。")
         elif event == "queue_item_stopped":
             self._history_update(status="stopped", force=True)
             self._log("当前条目已停止，剩余队列不再启动。")
@@ -2080,6 +2173,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._recovering = False
             self._set_downloading_state(False)
             self.current_job = None
+            if self._recent_batch_ids and not self._batch_view:
+                self.batch_button.configure(text="最近一批")
             queued_ids = {entry[2] for entry in self._queue_entries}
             for record in self.history_records:
                 if record.record_id in queued_ids and record.status == "queued":
@@ -2090,9 +2185,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
             total = int(payload.get("total", 0))
             skipped = int(payload.get("skipped", 0))
             pending = int(payload.get("subtitle_pending", 0))
-            if pending or skipped:
+            deferred = int(payload.get("deferred", 0))
+            if pending or skipped or deferred:
                 summary = f"完成 {completed} · 跳过 {skipped} · 待补字幕 {pending} · 失败 {failed}"
                 title = "下载队列已停止" if payload.get("stopped") else "下载队列已完成"
+                if deferred:
+                    summary += f" · 暂缓 {deferred}"
+                    if not payload.get("stopped"):
+                        title = "队列已结束，仍有暂缓任务"
                 self.status_var.set(title)
                 self.progress_detail_var.set(summary)
                 self._show_notice("warning" if pending or failed else "info", title, summary)
@@ -2131,7 +2231,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.status_var.set("继续下载")
             self._history_update(status="downloading", force=True)
         elif event == "stopping":
-            self.status_var.set("正在安全停止")
+            deferring = self._defer_request and self._defer_request.is_set() and not self.queue_stop_event.is_set()
+            self.status_var.set("正在暂缓当前项" if deferring else "正在安全停止")
             self._log("停止请求已发送，已完成数据和续传缓存会保留。")
         elif event == "stopped":
             self._set_downloading_state(False)
@@ -2507,12 +2608,28 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if query == "搜索任务或来源":
             query = ""
         scope = self.history_filter_var.get()
-        rows = [r for r in self.history_records if _history_record_matches(r, query, scope)]
+        source = self.history_records
+        if self._batch_view:
+            by_id = {r.record_id: r for r in source}
+            source = [by_id[key] for key in self._batch_view if key in by_id]
+        rows = [r for r in source if _history_record_matches(r, query, scope)]
         self.history_tree.set_rows(rows)
         self._history_rows = self.history_tree.rows
         counts = Counter(r.status for r in self.history_records)
         total = len(self.history_records)
-        self.history_title.configure(text="全部任务" if scope == "全部状态" else scope)
+        if self._batch_view:
+            title = "本批任务" if scope == "全部状态" else f"本批 · {scope}"
+            self.batch_button.configure(text="退出本批", image=self.theme.icon("x", "blue"))
+            self.batch_button.grid()
+        else:
+            title = "全部任务" if scope == "全部状态" else scope
+            if self._recent_batch_ids:
+                label = "本次队列" if self.is_downloading and self.queue_total > 1 else "最近一批"
+                self.batch_button.configure(text=label, image=self.theme.icon("layers", "blue"))
+                self.batch_button.grid()
+            else:
+                self.batch_button.grid_remove()
+        self.history_title.configure(text=title)
         for key, _, _icon in FILTERS:
             count = {
                 "全部状态": total, "进行中": sum(counts[s] for s in ACTIVE),
@@ -2520,21 +2637,26 @@ class UniversalVideoDownloaderApp(tk.Tk):
             }.get(key, counts[_history_filter_status(key)])
             self.nav[key][1].configure(text=str(count) if count else "")
         self._update_navigation()
-        self.history_summary_var.set(f"找到 {len(rows)} 个任务" if query else f"{len(rows)} 个任务")
+        if self._batch_view:
+            completed = sum(r.status == "completed" for r in source)
+            self.history_summary_var.set(f"显示 {len(rows)}/{len(source)} 项 · 本批完成 {completed} 项")
+        else:
+            self.history_summary_var.set(f"找到 {len(rows)} 个任务" if query else f"{len(rows)} 个任务")
         if rows:
             self.empty.place_forget()
         else:
-            initial = not total and not query and scope == "全部状态"
+            initial = not total and not query and scope == "全部状态" and not self._batch_view
             title = "还没有下载任务" if initial else "未找到匹配的任务" if query else "这里暂无任务"
             self.empty_label.configure(image=self.theme.crop(240 if initial else 324, 192, 80), text="\n" + title)
+            restore_batch = self._batch_view if self._batch_view and source else ()
             self.empty_action.configure(
                 state=tk.DISABLED if initial and self.is_downloading else tk.NORMAL,
-                text="粘贴链接" if initial else "显示全部任务",
+                text="粘贴链接" if initial else "显示本批任务" if restore_batch else "显示全部任务",
                 image=self.theme.icon("clipboard" if initial else "layers"),
-                command=self._paste_new if initial else partial(self._show_tasks, reset=True),
+                command=self._paste_new if initial else partial(self._show_tasks, reset=True, batch=restore_batch),
             )
             self.empty.place(relx=0.5, rely=0.43, anchor="center")
-        if total or query:
+        if total or query or self._batch_view:
             self.history_toolbar.grid()
             self.history_line.grid()
         else:
@@ -2567,9 +2689,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
             text="继续所选" if multi else action,
         )
         filtered = self.history_filter_var.get() != "全部状态" or self.history_search.get().strip() not in {"", "搜索任务或来源"}
+        retry_label = "继续本批未完成" if self._batch_view else "继续全部未完成"
         self.history_all_button.configure(
             state=tk.NORMAL if idle and visible else tk.DISABLED,
-            text=f"继续筛选结果 ({visible})" if filtered else f"继续全部未完成 ({visible})",
+            text=f"继续筛选结果 ({visible})" if filtered else f"{retry_label} ({visible})",
         )
         removable = any(self._can_remove_history(r) for r in self._history_rows.values())
         self.history_clear_button.configure(state=tk.NORMAL if removable else tk.DISABLED)
@@ -2586,7 +2709,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.history_detail_var.set(f"已选 {len(selected)} 项 · 可继续 {count} 项")
             self.location_entry.grid_remove()
         elif record:
-            self.history_detail_var.set(f"{_history_status_label(record.status)} · {record.error_message or record.title}")
+            self.history_detail_var.set(f"{_history_record_label(record)} · {record.error_message or record.title}")
             self.location_entry.grid()
             if self.location_var.get() != record.output_path:
                 self.location_var.set(record.output_path)
@@ -2755,23 +2878,23 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 if active() and paused == self._progress_paused and not self.pause_button.instate(["disabled"]):
                     self._toggle_pause()
 
-            def stop():
-                if active() and messagebox.askyesno(
-                    "停止下载", "停止当前下载和后续排队任务？已下载的文件及续传缓存会保留。",
-                    default=messagebox.NO, parent=self,
-                ) and active():
-                    self._stop_download()
-
             if self.current_job and not self.pause_button.instate(["disabled"]):
                 add("继续下载" if paused else "暂停下载", toggle)
+            if self._can_defer(self._defer_request):
+                add("暂缓当前项，继续下一项", partial(self._defer_current, self._defer_request))
             if not self.stop_button.instate(["disabled"]):
-                add("停止整个队列…" if self.queue_total > 1 else "停止下载…", stop)
+                add("停止整个队列…" if self.queue_total > 1 else "停止下载…",
+                    partial(self._confirm_stop, self._stop_target()))
         elif not self.history_retry_button.instate(["disabled"]):
             retry_count = sum(row.status in HISTORY_RETRY_STATES for row in rows)
             label = self.history_retry_button.cget("text") if single else f"继续所选未完成任务 ({retry_count})"
             add(label, self._retry_history)
         if not self.history_open_button.instate(["disabled"]):
             add("打开文件夹", self._open_history_output)
+        if single:
+            batch = self._original_batch(single)
+            if len(batch) > 1 and batch != self._batch_view:
+                add(f"查看同批任务 ({len(batch)})", partial(self._show_tasks, reset=True, batch=batch))
         if all(row.output_path for row in rows):
             add("复制保存路径", lambda: self._copy_text("\n".join(row.output_path for row in rows)))
         if menu.index(tk.END) is not None:
@@ -2824,6 +2947,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 return
         self.history_records = TaskStore.project(remaining, self._running_history_ids)
         retained = {r.record_id for r in remaining}
+        self._recent_batch_ids = tuple(key for key in self._recent_batch_ids if key in retained)
         if not self.is_downloading:
             self._queue_entries = [entry for entry in self._queue_entries if entry[2] in retained]
             if self.current_record_id not in retained:
@@ -3079,12 +3203,22 @@ def _subtitle_choice_map(candidates: list[VideoCandidate]) -> dict[str, tuple[st
     return choices
 
 
+def _history_display_status(record: DownloadRecord) -> str:
+    # Keep the persisted stopped state compatible with older recovery clients.
+    return "deferred" if record.status == "stopped" and record.error_code == "deferred" else record.status
+
+
+def _history_record_label(record: DownloadRecord) -> str:
+    return _history_status_label(_history_display_status(record))
+
+
 def _history_status_label(status: str) -> str:
     return {
         "queued": "排队中",
         "preparing": "准备中",
         "downloading": "下载中",
         "paused": "已暂停",
+        "deferred": "已暂缓",
         "completed": "已完成",
         "subtitle_pending": "待补字幕",
         "skipped": "已跳过",
@@ -3115,6 +3249,7 @@ def _history_filter_status(label: str) -> str | None:
         "已跳过": "skipped",
         "需重试": "failed",
         "已暂停": "paused",
+        "已暂缓": "deferred",
         "已中断": "interrupted",
         "已停止": "stopped",
     }.get(label)
@@ -3126,7 +3261,7 @@ def _history_record_matches(record: DownloadRecord, query: str, filter_label: st
     if filter_label == "未完成" and record.status in {"completed", "skipped"}:
         return False
     expected_status = _history_filter_status(filter_label)
-    if expected_status and record.status != expected_status:
+    if expected_status and _history_display_status(record) != expected_status:
         return False
     normalized_query = query.strip().casefold()
     if not normalized_query:
@@ -3137,7 +3272,7 @@ def _history_record_matches(record: DownloadRecord, query: str, filter_label: st
             record.source_host,
             record.source_type,
             record.output_path,
-            _history_status_label(record.status),
+            _history_record_label(record),
         )
     ).casefold()
     return normalized_query in searchable

@@ -54,6 +54,8 @@ def run(capture_dir: Path | None = None) -> None:
             errors = []
             app.report_callback_exception = lambda *args: errors.append(args)
             try:
+                app.new_button.invoke()
+                app.main_notebook.settle()
                 app.output_dir_var.set("Demo downloads")
                 app.url_var.set("https://example.com/collection")
                 app._analysis_url = app.url_var.get()
@@ -70,11 +72,11 @@ def run(capture_dir: Path | None = None) -> None:
                     app.geometry(size)
                     app.update()
                     for name in ("url_entry", "analyze_button", "select_all_button", "deselect_button",
-                                 "start_button", "pause_button", "stop_button", "segment_canvas",
-                                 "candidate_search", "candidate_sort", "retry_queue_button"):
+                                 "start_button", "candidate_search", "candidate_sort"):
                         assert_visible(getattr(app, name))
+                    assert not app.dock.winfo_ismapped()
                     capture(app, capture_dir, f"selection-{size}.png")
-                    print(f"PASS {size}: primary controls and progress fully visible")
+                    print(f"PASS {size}: primary controls visible, idle dock hidden")
 
                 app.candidate_query_var.set("episode 12")
                 app.candidate_sort_var.set("标题降序")
@@ -110,7 +112,13 @@ def run(capture_dir: Path | None = None) -> None:
                 queue = desktop._plan_output_paths(candidates, Path("Demo downloads"), "demo.mp4", avoid_existing=False)
                 app._persist_queue(queue)
                 assert len(app.history_store.load()) == 125
+                app._begin_queue(len(queue))
+                app.main_notebook.settle()
+                app.batch_button.invoke()
                 app._handle_event("queue_item_started", {"candidate": candidates[0], "output": str(queue[0][1]), "index": 1, "total": 125})
+                app.update()
+                for control in (app.pause_button, app.stop_button, app.batch_button, app.filter_button):
+                    assert_visible(control)
                 app._update_progress({"done": 40, "total": 100, "bytes_done": 4194304})
                 first = float(app.progress["value"])
                 time.sleep(0.1)
@@ -122,12 +130,14 @@ def run(capture_dir: Path | None = None) -> None:
                 assert len(app._unfinished_queue_entries()) == 125
                 assert not app.retry_queue_button.instate(["disabled"])
                 assert not app._motion_after_id
-                app.main_notebook.select(app.history_tab)
-                app.history_filter_var.set("未完成")
-                app._refresh_history()
+                app._show_tasks("未完成", batch=app._batch_view)
                 app.update()
-                assert len(app.history_tree.get_children()) == 125
+                assert len(app.history_tree.ids) == 125
+                for control in (app.batch_button, app.history_all_button, app.history_clear_button,
+                                app.history_summary_label, app.filter_button):
+                    assert_visible(control)
                 capture(app, capture_dir, "queued-history.png")
+                app.batch_button.invoke()
                 app.main_notebook.select(app.download_tab)
                 app.reduce_motion_var.set(True)
                 app._on_motion_preference_changed()
@@ -162,6 +172,7 @@ def run(capture_dir: Path | None = None) -> None:
                     error_code="network_timeout", error_message="Connection timed out",
                 )]
                 app.main_notebook.select(app.history_tab)
+                app.main_notebook.settle()
                 app._refresh_history()
                 app.history_tree.selection_set("demo-history")
                 app.update()
@@ -170,9 +181,11 @@ def run(capture_dir: Path | None = None) -> None:
                 assert "Connection timed out" in app.history_detail_var.get()
                 capture(app, capture_dir, "history-recovery.png")
 
-                app.main_notebook.select(app.download_tab)
-                log_tab = app.log_text.frame.master
-                log_tab.master.select(log_tab)
+                app.log_button.invoke()
+                app.main_notebook.settle()
+                app.update()
+                assert_visible(app.retry_queue_button)
+                assert_visible(app.segment_canvas)
                 for index in range(desktop.MAX_LOG_LINES + 20):
                     app._log(f"Synthetic event {index}")
                 app.update()
