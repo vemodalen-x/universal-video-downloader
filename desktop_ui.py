@@ -193,6 +193,48 @@ class PageStack(ttk.Frame):
         return page
 
 
+def bind_context(widget, pointer, keyboard):
+    widget.bind("<Button-3>", pointer)
+    widget.bind("<Shift-F10>", keyboard)
+    if sys.platform == "darwin":
+        widget.bind("<Button-2>", pointer)
+        widget.bind("<Control-Button-1>", pointer)
+
+
+def bind_entry_menu(entry):
+    """Use native editing events so selection replacement and validation follow Tk."""
+    menu = tk.Menu(entry, tearoff=False)
+
+    def show(event, keyboard=False):
+        if entry.instate(["disabled"]):
+            return "break"
+        entry.focus_set()
+        selected = entry.selection_present()
+        if keyboard:
+            x, y = entry.winfo_rootx() + 12, entry.winfo_rooty() + entry.winfo_height()
+        else:
+            x, y = event.x_root, event.y_root
+            if not selected:
+                entry.icursor(f"@{event.x}")
+        menu.delete(0, tk.END)
+        editable = not entry.instate(["readonly"])
+        if not entry.cget("show"):
+            if editable:
+                menu.add_command(label="剪切", command=lambda: entry.event_generate("<<Cut>>"),
+                                 state=tk.NORMAL if selected else tk.DISABLED)
+            menu.add_command(label="复制", command=lambda: entry.event_generate("<<Copy>>"),
+                             state=tk.NORMAL if selected else tk.DISABLED)
+        if editable:
+            menu.add_command(label="粘贴", command=lambda: entry.event_generate("<<Paste>>"))
+        menu.add_separator()
+        menu.add_command(label="全选", command=lambda: entry.selection_range(0, tk.END),
+                         state=tk.NORMAL if entry.index(tk.END) else tk.DISABLED)
+        menu.tk_popup(x, y)
+        return "break"
+
+    bind_context(entry, show, lambda event: show(event, keyboard=True))
+
+
 def tooltip(widget, label):
     """Show an icon's name on hover without changing window focus. @codex-comment"""
     timer = tip = None
@@ -272,6 +314,7 @@ class TaskList(tk.Canvas):
         self.ids = []
         self.selected = set()
         self.anchor = self.cursor_id = self.hover = None
+        self.hover_icon = self.pressed = self.last_body = None
         self.painted = {}
         self.live = (None, 0)
         self.timer = None
@@ -280,7 +323,10 @@ class TaskList(tk.Canvas):
         tooltip(self, self._hint)
         self.bind("<Leave>", lambda _: self._hover(None))
         self.bind("<Button-1>", self._click)
+        self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Double-1>", self._double)
+        bind_context(self, self._context, self._keyboard_context)
+        self.bind("<Delete>", lambda _: self.action("delete"))
         self.bind("<MouseWheel>", self._wheel)
         for number in (4, 5):
             self.bind(f"<Button-{number}>", self._wheel)
@@ -289,8 +335,9 @@ class TaskList(tk.Canvas):
         self.bind("<Control-a>", self._all)
         if sys.platform == "darwin":
             self.bind("<Command-a>", self._all)
+            self.bind("<BackSpace>", lambda _: self.action("delete"))
         self.bind("<Escape>", lambda _: self.selection_set())
-        self.bind("<Return>", lambda _: self.action("primary"))
+        self.bind("<Return>", lambda _: self.action("open"))
         self.bind("<space>", lambda _: self.action("primary"))
         for event in ("<FocusIn>", "<FocusOut>"):
             self.bind(event, lambda _: self.invalidate())
@@ -304,6 +351,7 @@ class TaskList(tk.Canvas):
         self._selection_changed()
 
     def _selection_changed(self):
+        self.pressed = self.last_body = None
         self.invalidate()
         self.changed()
 
@@ -318,7 +366,7 @@ class TaskList(tk.Canvas):
                 self.anchor = None
             if self.cursor_id not in self.rows:
                 self.cursor_id = None
-            self.hover = None
+            self._reset_pointer()
             self._resize()
         self.invalidate()
 
@@ -331,8 +379,12 @@ class TaskList(tk.Canvas):
 
     def scroll(self, *args):
         self.yview(*args)
-        self.hover = None
+        self._reset_pointer()
         self.invalidate()
+
+    def _reset_pointer(self):
+        self.hover = self.hover_icon = self.pressed = self.last_body = None
+        self.configure(cursor="")
 
     def _wheel(self, event):
         if event.num in (4, 5):
@@ -348,11 +400,19 @@ class TaskList(tk.Canvas):
         index = int(self.canvasy(event.y) // self.ROW)
         return self.ids[index] if 0 <= index < len(self.ids) else None
 
+    def _modified(self, event):
+        return event.state & (0x0D if sys.platform == "darwin" else 0x05)
+
+    def _on_icon(self, event):
+        if self._modified(event) or self.winfo_width() < 300:
+            return False
+        dx = event.x - (self.winfo_width() - 39)
+        dy = self.canvasy(event.y) % self.ROW - self.ROW // 2
+        return dx * dx + dy * dy <= 20 ** 2
+
     def _hint(self, event):
         key = self._at(event)
-        if not key:
-            return None
-        if event.x >= self.winfo_width() - 64:
+        if key and self._on_icon(event):
             icon = self.action("icon", self.rows[key])[0]
             return {"rotate-cw": "重试", "pause": "暂停", "play": "继续下载",
                     "captions": "补下载字幕", "folder-open": "打开文件夹"}.get(icon)
@@ -360,32 +420,79 @@ class TaskList(tk.Canvas):
 
     def _hover(self, event):
         key = self._at(event)
-        if key != self.hover:
-            self.hover = key
+        icon = key if key and self._on_icon(event) else None
+        if self.pressed and self.pressed[0] != icon:
+            self.pressed = None
+        if (key, icon) != (self.hover, self.hover_icon):
+            self.hover, self.hover_icon = key, icon
+            self.configure(cursor="hand2" if icon else "")
             self.invalidate()
-        self.configure(cursor="hand2" if key and event.x >= self.winfo_width() - 64 else "")
+
+    def _target(self, key):
+        row = self.rows[key]
+        return key, row.status, row.output_path, self.action("icon", row)
 
     def _click(self, event):
         self.focus_set()
         key = self._at(event)
         if not key:
             self.selection_set()
-        elif event.x >= self.winfo_width() - 64:
-            self.selection_set(key)
-            self.action("primary")
-        elif event.state & 1 and self.anchor:
+        elif event.state & 1:
+            self.anchor = self.anchor or key
             self._range(key)
         elif event.state & 4 or (sys.platform == "darwin" and event.state & 8):
             self.selected.symmetric_difference_update({key})
             self.cursor_id = self.anchor = key
             self._selection_changed()
+        elif self._on_icon(event):
+            # Selecting now would resize the inspector and scroll the bottom row away.
+            self.last_body = None
+            self.pressed = self._target(key)
+            self.invalidate()
+        else:
+            self.selection_set(key)
+            self.last_body = self._target(key)
+
+    def _release(self, event):
+        pressed, self.pressed = self.pressed, None
+        if not pressed:
+            return
+        self.invalidate()
+        key = self._at(event)
+        if (key and 0 <= event.y < self.winfo_height()
+                and self._on_icon(event) and self._target(key) == pressed):
+            self.selection_set(key)
+            self.action("primary")
+
+    def _double(self, event):
+        key = self._at(event)
+        if self._modified(event) or not key:
+            self._click(event)
+        elif self._on_icon(event):
+            self.pressed = None
+        elif self.last_body == self._target(key) and self.selected == {key}:
+            self.last_body = None
+            self.action("open")
         else:
             self.selection_set(key)
 
-    def _double(self, event):
-        if self._at(event) and event.x < self.winfo_width() - 64:
-            self.selection_set(self._at(event))
-            self.action("folder")
+    def _context(self, event):
+        self.pressed = self.last_body = None
+        key = self._at(event)
+        if key:
+            self.focus_set()
+            if key not in self.selected:
+                self.selection_set(key)
+            self.action("menu", (event.x_root, event.y_root))
+        return "break"
+
+    def _keyboard_context(self, _event):
+        if self.selected:
+            key = self.cursor_id if self.cursor_id in self.selected else self.selection()[0]
+            self.see(key)
+            y = self.ids.index(key) * self.ROW - int(self.canvasy(0)) + self.ROW // 2
+            self.action("menu", (self.winfo_rootx() + 40, self.winfo_rooty() + y))
+        return "break"
 
     def _all(self, _event):
         self.selection_set(*self.ids)
@@ -441,7 +548,9 @@ class TaskList(tk.Canvas):
             record = self.rows[key]
             selected = key in self.selected
             action = self.action("icon", record)
-            state = (w, record, selected, key == self.hover, focused and key == self.cursor_id, action)
+            pressed = self.pressed and self.pressed[0] == key
+            button_bg = "#BDD9FF" if pressed else "#D9E9FD" if key == self.hover_icon else "#F0F3F7"
+            state = (w, record, selected, key == self.hover, focused and key == self.cursor_id, action, button_bg)
             if self.painted.get(index) != state:
                 self.delete(f"row{index}")
                 self._draw(index, *state)
@@ -460,7 +569,7 @@ class TaskList(tk.Canvas):
             self.itemconfigure(tag + "amount", text=f"{percent:.0f}%")
             return
 
-    def _draw(self, index, w, row, selected, hovered, focused, action):
+    def _draw(self, index, w, row, selected, hovered, focused, action, button_bg):
         y = self.ROW * index
         tag = f"row{index}"
         bg = "#EAF3FF" if selected else "#F7F9FC" if hovered else "white"
@@ -500,7 +609,7 @@ class TaskList(tk.Canvas):
                              width=5, fill=color if color != MUTED else "#95A7BA", capstyle="round",
                              tags=(tag, tag + "fill"))
         icon, tone = action
-        self.create_oval(w - 56, y + 24, w - 22, y + 58, fill="#D9E9FD" if hovered else "#F0F3F7", outline="", tags=tag)
+        self.create_oval(w - 56, y + 24, w - 22, y + 58, fill=button_bg, outline="", tags=tag)
         self.create_image(w - 39, y + 41, image=self.theme.icon(icon, tone), tags=tag)
 
     def destroy(self):

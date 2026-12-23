@@ -17,6 +17,7 @@ class TaskStore:
 
     def __init__(self, legacy_path: Path, limit: int = HISTORY_RECORD_LIMIT) -> None:
         self.path = legacy_path.with_suffix(".sqlite3")
+        self._queue_lock: sqlite3.Connection | None = None
         self.limit = max(10, limit)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._transaction(initialize=True) as db:
@@ -100,10 +101,61 @@ class TaskStore:
             self._prune(db)
             return self._read(db)
 
-    def clear_completed(self) -> list[DownloadRecord]:
+    def protect_queue(self) -> None:
+        """Hold a shared lock on an empty sidecar, not on the writable WAL journal."""
+        if self._queue_lock is not None:
+            return
+        try:
+            lock = sqlite3.connect(self.path.with_suffix(".queue-lock"), timeout=1)
+            try:
+                lock.execute("BEGIN")
+                lock.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            except sqlite3.Error:
+                lock.close()
+                raise
+            self._queue_lock = lock
+        except sqlite3.Error as exc:
+            raise OSError("无法保护正在下载的任务，请稍后重试。") from exc
+
+    def release_queue(self) -> None:
+        if self._queue_lock is not None:
+            self._queue_lock.close()
+            self._queue_lock = None
+
+    @contextmanager
+    def _deletion(self) -> Iterator[sqlite3.Connection]:
+        # The journal writer lock serializes deletions, including the temporary
+        # upgrade of this window's shared queue lock. Process exit releases both.
         with self._transaction() as db:
+            own_queue = self._queue_lock is not None
+            self.release_queue()
+            try:
+                with closing(sqlite3.connect(self.path.with_suffix(".queue-lock"), timeout=0)) as lock:
+                    try:
+                        lock.execute("BEGIN EXCLUSIVE")
+                    except sqlite3.OperationalError as exc:
+                        raise OSError("其他窗口正在使用任务记录，请在该窗口结束下载后再删除。") from exc
+                    yield db
+            finally:
+                if own_queue:
+                    self.protect_queue()
+
+    def clear_completed(self) -> list[DownloadRecord]:
+        with self._deletion() as db:
             db.execute("DELETE FROM tasks WHERE status IN ('completed','skipped')")
             return self._read(db)
+
+    def delete_records(self, records: Iterable[DownloadRecord]) -> list[DownloadRecord]:
+        """Delete only the confirmed journal snapshots, or none if another window changed one."""
+        selected = {r.record_id: DownloadRecord.from_dict(asdict(r)) for r in records}
+        with self._deletion() as db:
+            rows = self._read(db)
+            # Crashed runs are displayed as interrupted without rewriting the stored status.
+            current = {r.record_id: r for r in self.project(rows)}
+            if any(current.get(key) != row for key, row in selected.items()):
+                raise OSError("任务记录已变化，请核对最新状态后再删除。")
+            db.executemany("DELETE FROM tasks WHERE id=?", ((key,) for key in selected))
+            return [r for r in rows if r.record_id not in selected]
 
     def interrupted(self) -> list[DownloadRecord]:
         return self.project(self.load())

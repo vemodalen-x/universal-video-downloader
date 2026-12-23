@@ -5,10 +5,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+from download_store import TaskStore
 from m3u8_core import DownloadRecord, MediaFormat, VideoCandidate
 
 
@@ -102,12 +103,249 @@ def test_clear_requires_confirmation_and_keeps_files(window, tmp_path):
         replace(row(0, "completed"), output_path=str(saved)), row(1, "skipped"), row(2),
     ])
     app._refresh_history()
-    with patch("m3u8_desktop_app.messagebox.askyesno", side_effect=[False, True]):
+    with patch.object(app.history_clear_menu, "tk_popup"), patch(
+        "m3u8_desktop_app.messagebox.askyesno", side_effect=[False, True]
+    ):
         app.history_clear_button.invoke()
+        app.history_clear_menu.invoke("清除已完成和已跳过记录*")
         assert len(app.history_store.load()) == 3
         app.history_clear_button.invoke()
+        app.history_clear_menu.invoke("清除已完成和已跳过记录*")
     assert app.history_store.load() == [row(2)]
     assert saved.read_bytes() == b"synthetic"
+
+
+def test_task_action_requires_release_on_same_button_without_modifiers(window):
+    app = window
+    app.history_records = [row(i) for i in range(3)]
+    app._refresh_history()
+    app.update()
+    tree = app.history_tree
+    x = tree.winfo_width() - 39
+    with patch.object(app, "_retry_history") as retry, patch.object(app, "_open_history_output") as folder:
+        tree.event_generate("<Button-1>", x=x, y=8)
+        tree.event_generate("<ButtonRelease-1>", x=x, y=8)
+        tree.event_generate("<Control-Button-1>", x=x, y=tree.ROW + 41)
+        tree.event_generate("<ButtonRelease-1>", x=x, y=tree.ROW + 41)
+        assert tree.selection() == ("0", "1")
+        tree.event_generate("<Shift-Button-1>", x=x, y=2 * tree.ROW + 41)
+        tree.event_generate("<ButtonRelease-1>", x=x, y=2 * tree.ROW + 41)
+        assert tree.selection() == ("1", "2")
+        tree.event_generate("<Button-1>", x=x, y=41, time=1000)
+        tree.event_generate("<B1-Motion>", x=x - 70, y=41)
+        tree.event_generate("<ButtonRelease-1>", x=x, y=41)
+        assert tree.selection() == ("1", "2")
+        tree.event_generate("<Button-1>", x=x, y=41, time=2000)
+        app.history_records[0] = row(0, "completed")
+        app._refresh_history()
+        tree.event_generate("<ButtonRelease-1>", x=x, y=41)
+        retry.assert_not_called()
+        folder.assert_not_called()
+        tree.event_generate("<Button-1>", x=x, y=tree.ROW + 41, time=3000)
+        retry.assert_not_called()
+        tree.event_generate("<ButtonRelease-1>", x=x, y=tree.ROW + 41)
+        tree.event_generate("<Button-1>", x=x, y=tree.ROW + 41, time=3100)
+        tree.event_generate("<ButtonRelease-1>", x=x, y=tree.ROW + 41)
+        retry.assert_called_once()
+        assert tree.selection() == ("1",)
+
+
+def test_bottom_button_stays_under_pointer_until_released(window):
+    app = window
+    app.history_records = [row(i) for i in range(30)]
+    app._refresh_history()
+    app.update()
+    tree = app.history_tree
+    last = (tree.winfo_height() - tree.ROW // 2 - 1) // tree.ROW
+    x, y = tree.winfo_width() - 39, last * tree.ROW + tree.ROW // 2
+    with patch.object(app, "_retry_history") as retry:
+        tree.event_generate("<Button-1>", x=x, y=y, time=4000)
+        app.update()
+        tree.event_generate("<ButtonRelease-1>", x=x, y=y, time=4070)
+        retry.assert_called_once()
+        assert tree.selection() == (str(last),)
+
+
+def test_double_click_opens_only_finished_media_and_never_retries(window, tmp_path):
+    app = window
+    saved = tmp_path / "test.MP4"
+    saved.write_bytes(b"offline test")
+    app.history_records = [replace(row(0, "completed"), output_path=str(saved)), row(1)]
+    app._refresh_history()
+    app.update()
+    tree = app.history_tree
+    with patch("m3u8_desktop_app._open_local_path") as opened, patch.object(
+        app, "_open_history_output"
+    ) as folder, patch.object(app, "_retry_history") as retry:
+        for i in (0, 1):
+            for timestamp in (5000, 5100):
+                tree.event_generate("<Button-1>", x=100, y=i * tree.ROW + 36, time=timestamp)
+                tree.event_generate("<ButtonRelease-1>", x=100, y=i * tree.ROW + 36)
+        opened.assert_called_once_with(saved.resolve())
+        folder.assert_called_once()
+        retry.assert_not_called()
+        tree.selection_set("0")
+        saved.unlink()
+        app._task_action("open")
+        assert "无法打开" in app.history_detail_var.get()
+        script = tmp_path / "script.cmd"
+        script.write_bytes(b"test")
+        with patch.object(Path, "resolve", return_value=script):
+            app._open_history_media()
+        app.history_records[0] = replace(row(0, "completed"), output_path=str(script))
+        app._refresh_history()
+        app._open_history_media()
+        opened.assert_called_once()
+
+
+def test_history_menu_cannot_switch_targets_or_stop_next_job(window):
+    app = window
+    app.history_records = [row(0, "downloading"), row(1, "queued")]
+    app._begin_queue(2)
+    app.current_record_id = "0"
+    app.current_candidate = VideoCandidate("Clip", "https://example.test/0", "https://example.test/")
+    app.current_job = Mock()
+    app.current_job.pause_event.is_set.return_value = True
+    app._handle_event("job_ready", {"job": app.current_job})
+    app._refresh_history()
+    tree = app.history_tree
+    menu = app.history_context_menu
+    tree.selection_set("0")
+    with patch.object(menu, "tk_popup"), patch.object(app, "_copy_text") as copy:
+        app._show_history_context(0, 0)
+        menu.invoke("暂停下载")
+        app.current_job.pause.assert_called_once()
+        app.current_job.pause_event.is_set.return_value = False
+        app.pause_button.invoke()
+        app.current_job.resume.assert_not_called()
+        app._progress_paused = True
+        menu.invoke("暂停下载")
+        app.current_job.pause.assert_called_once()
+        app._show_history_context(0, 0)
+        menu.invoke("继续下载")
+        app.current_job.resume.assert_called_once()
+        tree.selection_set("1")
+        menu.invoke("复制保存路径")
+        copy.assert_not_called()
+        tree.selection_set("0")
+
+        def advance(*args, **kwargs):
+            app.current_record_id = "1"
+            app.current_job = Mock()
+            return True
+
+        with patch("m3u8_desktop_app.messagebox.askyesno", side_effect=advance) as confirm:
+            menu.invoke("停止整个队列*")
+            confirm.assert_called_once()
+        assert not app.queue_stop_event.is_set()
+        tree.selection_set("0", "1")
+        app._show_history_context(0, 0)
+        menu.invoke("复制保存路径")
+        copy.assert_called_once_with("output/0.mp4\noutput/1.mp4")
+    app._set_downloading_state(False)
+
+
+def test_right_click_targets_clicked_row_or_existing_multiselection(window):
+    app = window
+    app.history_records = app.history_store.upsert_many([row(0), row(1, "completed"), row(2, "skipped")])
+    app._refresh_history()
+    app.update()
+    tree = app.history_tree
+    tree.selection_set("0", "2")
+    with patch.object(app.history_context_menu, "tk_popup") as popup, patch(
+        "m3u8_desktop_app.messagebox.askyesno", side_effect=[False, True, True]
+    ) as confirm:
+        tree.event_generate("<Button-3>", x=18, y=tree.ROW + 12)
+        assert tree.selection() == ("1",)
+        app.history_context_menu.invoke("删除记录*")
+        assert len(app.history_store.load()) == 3
+        tree.event_generate("<Button-3>", x=18, y=tree.ROW + 12)
+        app.history_context_menu.invoke("删除记录*")
+        assert app.history_store.load() == [row(0), row(2, "skipped")]
+        assert not tree.selection()
+        tree.event_generate("<Button-3>", x=18, y=tree.ROW * 2 + 20)
+        assert popup.call_count == 2
+        tree.selection_set("0", "2")
+        tree.event_generate("<Button-3>", x=18, y=tree.ROW + 12)
+        assert tree.selection() == ("0", "2")
+        app.history_context_menu.invoke("删除所选记录*")
+        assert "2" in confirm.call_args.args[1]
+    assert app.history_store.load() == [] and not tree.ids
+
+
+def test_changed_selection_cancels_confirmed_deletion(window):
+    app = window
+    records = app.history_records = app.history_store.upsert_many([row(1), row(2)])
+    app._refresh_history()
+    app.history_tree.selection_set("1")
+
+    def select_other(*args, **kwargs):
+        app.history_tree.selection_set("2")
+        return True
+
+    with patch("m3u8_desktop_app.messagebox.askyesno", side_effect=select_other):
+        app._delete_selected_history()
+    assert app.history_store.load() == records
+
+
+def test_clear_unfinished_respects_search_and_retry_state(window, tmp_path):
+    app = window
+    candidate = VideoCandidate("Lesson 1", "https://example.test/1.mp4", "https://example.test/", source_type="direct")
+    app._queue_entries = [(candidate, tmp_path / "1.mp4", "1")]
+    app.history_records = app.history_store.upsert_many([
+        row(1), row(10, "subtitle_pending"), row(11, "completed"), row(12, "skipped"), row(2, "stopped"),
+    ])
+    app._refresh_history()
+    app._focus_search()
+    app.history_search.insert(0, "Lesson 1")
+    app._sync_queue_retry()
+    assert not app.retry_queue_button.instate(["disabled"])
+    with patch.object(app.history_clear_menu, "tk_popup"), patch(
+        "m3u8_desktop_app.messagebox.askyesno", return_value=True
+    ) as confirm:
+        app.history_clear_button.invoke()
+        app.history_clear_menu.invoke("清除未完成记录*")
+    assert "2" in confirm.call_args.args[1]
+    assert app.history_store.load() == [row(11, "completed"), row(12, "skipped"), row(2, "stopped")]
+    assert app.history_tree.ids == ["11", "12"]
+    assert not app._queue_entries and app.retry_queue_button.instate(["disabled"])
+
+
+def test_delete_protects_active_recovery_and_catches_state_change(window):
+    app = window
+    records = app.history_records = app.history_store.upsert_many([row(1), row(2, "failed")])
+    app._refresh_history()
+    other = TaskStore(app.history_store.path)
+    with patch("m3u8_desktop_app.threading.Thread"):
+        app._start_history_queue(records[:1])
+    app.update()
+    tree = app.history_tree
+    try:
+        with patch.object(app.history_context_menu, "tk_popup"), patch(
+            "m3u8_desktop_app.messagebox.askyesno", return_value=True
+        ):
+            tree.event_generate("<Button-3>", x=18, y=15)
+            assert app.history_context_menu.entrycget("删除记录*", "state") == "disabled"
+            app._delete_selected_history()
+            assert app.history_store.load() == records
+            tree.selection_set("2")
+            app._delete_selected_history()
+            assert app.history_store.load() == records[:1]
+            with pytest.raises(OSError, match="其他窗口"):
+                other.delete_records(records[:1])
+    finally:
+        app.event_buffer.put("queue_finished", {"total": 1, "stopped": True})
+        app._drain_events()
+    tree.selection_set("1")
+    with patch("m3u8_desktop_app.messagebox.askyesno", return_value=True), patch(
+        "m3u8_desktop_app.messagebox.showerror"
+    ) as warning:
+        app.history_store.upsert(row(1, "completed"))
+        app._delete_selected_history()
+        warning.assert_called_once()
+    assert app.history_store.load() == [row(1, "completed")]
+    assert app.history_tree.rows["1"].status == "completed"
+    assert other.delete_records(other.load()) == []
 
 
 def test_live_controls_follow_the_job_across_pages(window):
@@ -139,6 +377,71 @@ def test_live_controls_follow_the_job_across_pages(window):
     assert app._task_action("icon", tree.rows["44"]) == ("play", "blue")
     app.stop_button.invoke()
     assert app.queue_stop_event.is_set() and app.stop_button.instate(["disabled"])
+
+
+def test_media_menu_follows_visible_selection_and_ignores_stale_actions(window):
+    app = window
+    app.reduce_motion_var.set(True)
+    app.new_button.invoke()
+    app.url_var.set("https://example.test/lesson")
+    app._analysis_url = app.url_var.get()
+    app._on_analysis_done([
+        VideoCandidate(title, f"https://example.test/{i}.mp4", app.url_var.get(), source_type="direct")
+        for i, title in enumerate(("Part 1", "Part 2", "Trailer"))
+    ])
+    app.candidate_query_var.set("Part")
+    app._apply_candidate_filter()
+    app.update()
+    tree = app.candidate_tree
+    menu = app.candidate_context_menu
+    _, y, _, height = tree.bbox("1")
+    with patch.object(menu, "tk_popup") as popup, patch.object(app, "_start_download") as download, patch.object(
+        app, "_copy_text"
+    ) as copy:
+        tree.event_generate("<Button-3>", x=32, y=4)
+        popup.assert_not_called()
+        tree.event_generate("<Button-3>", x=32, y=y + height // 2)
+        assert tree.selection() == ("1",)
+        app.file_name_var.set("Custom.mp4")
+        menu.invoke("编辑保存文件名")
+        assert app.file_name_entry.selection_present()
+        assert app.file_name_entry.index("sel.last") == len("Custom")
+        tree.event_generate("<Button-3>", x=32, y=y + height // 2)
+        assert app.file_name_var.get() == "Custom.mp4"
+        menu.invoke("全选当前结果")
+        assert tree.selection() == ("0", "1")
+        tree.event_generate("<Button-3>", x=32, y=y + height // 2)
+        menu.invoke("复制标题")
+        copy.assert_called_once_with("Part 1\nPart 2")
+        download.assert_not_called()
+        menu.invoke("下载选中项*")
+        download.assert_called_once()
+        tree.event_generate("<Button-1>", x=55, y=tree.winfo_height() - 12)
+        assert not tree.selection()
+        app._select_all_candidates()
+        app.candidate_query_var.set("Trailer")
+        menu.invoke("下载选中项*")
+        app._apply_candidate_filter()
+        assert not tree.selection()
+        app.is_downloading = True
+        tree.event_generate("<Button-3>", x=32, y=tree.bbox("2")[1] + 6)
+        assert not tree.selection() and popup.call_count == 3
+        download.assert_called_once()
+        app.is_downloading = False
+
+
+def test_entry_context_respects_readonly_and_masked_fields(window):
+    app = window
+    with patch("tkinter.Menu.tk_popup"):
+        for entry, expected in (
+            (app.url_entry, ["剪切", "复制", "粘贴", "全选"]),
+            (app.access_code_entry, ["粘贴", "全选"]),
+            (app.location_entry, ["复制", "全选"]),
+        ):
+            entry.event_generate("<Button-3>", x=12, y=10)
+            menu, = entry.winfo_children()
+            assert [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                    if menu.type(i) == "command"] == expected
 
 
 @pytest.mark.parametrize("size", ["1040x720", "1180x780"])
@@ -205,6 +508,7 @@ def test_create_fail_reopen_and_retry_through_task_action(window, tmp_path, monk
         app.update()
         tree = app.history_tree
         tree.event_generate("<Button-1>", x=tree.winfo_width() - 39, y=41)
+        tree.event_generate("<ButtonRelease-1>", x=tree.winfo_width() - 39, y=41)
         wait_ui(app, lambda: not app.is_analyzing and not app.is_downloading)
         done, = app.history_store.load()
         assert done.record_id == failed.record_id and done.status == "completed"

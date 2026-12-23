@@ -66,6 +66,67 @@ def test_bad_batch_is_rolled_back(tmp_path):
     assert store.load() == [task()]
 
 
+def test_history_delete_is_persistent_and_preserves_files(tmp_path):
+    path = tmp_path / "history.json"
+    saved = tmp_path / "shared.mp4"
+    saved.write_bytes(b"saved")
+    store = TaskStore(path)
+    keep = replace(task("done", "completed"), output_path=str(saved))
+    rows = store.upsert_many([task(), replace(task("failed", "failed"), output_path=str(saved)), keep])
+    assert store.delete_records(TaskStore.project(rows[:2])) == [keep]
+    assert TaskStore(path).load() == [keep]
+    assert saved.read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("changed", [
+    dict(status="completed"), dict(updated_at=22), dict(status="downloading"),
+    dict(output_path="replacement.mp4"), dict(media_key="b" * 64),
+])
+def test_history_delete_rejects_stale_batch(tmp_path, changed):
+    path = tmp_path / "history.json"
+    store = TaskStore(path)
+    rows = store.upsert_many([task("one", "stopped"), task("two", "failed")])
+    updated = replace(rows[1], **changed)
+    TaskStore(path).upsert(updated)
+    with pytest.raises(OSError, match="记录已变化"):
+        store.delete_records(rows)
+    assert set(r.record_id for r in store.load()) == {"one", "two"}
+    assert updated in store.load()
+
+
+def test_history_delete_rejects_unprojected_active_row(tmp_path):
+    store = TaskStore(tmp_path / "history.json")
+    store.upsert(task())
+    with pytest.raises(OSError):
+        store.delete_records([task()])
+    assert store.load() == [task()]
+
+
+def test_active_queue_is_not_a_crashed_run_in_another_window(tmp_path):
+    path = tmp_path / "history.json"
+    first, second = TaskStore(path), TaskStore(path)
+    first.upsert_many([task(), task("idle", "failed")])
+    first.protect_queue()
+    try:
+        pending, idle = second.interrupted()
+        assert pending.status == "interrupted"
+        with pytest.raises(OSError, match="其他窗口"):
+            second.delete_records([pending, idle])
+        assert len(first.load()) == 2
+        assert first.delete_records([idle]) == [task()]
+        second.protect_queue()
+        try:
+            with pytest.raises(OSError, match="其他窗口"):
+                first.delete_records([pending])
+        finally:
+            second.release_queue()
+        with pytest.raises(OSError, match="其他窗口"):
+            second.delete_records([pending])
+    finally:
+        first.release_queue()
+    assert second.delete_records([pending]) == []
+
+
 def test_large_restart_recovers_order_and_prunes_only_terminal_history(tmp_path):
     path = tmp_path / "history.json"
     store = TaskStore(path, limit=10)
