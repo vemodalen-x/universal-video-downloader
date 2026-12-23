@@ -81,6 +81,8 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
     ("history.sqlite3", b"synthetic"),
     ("history.sqlite3-shm", b"synthetic"),
     ("history.sqlite3-wal", b"synthetic"),
+    ("history.queue-lock", b"synthetic"),
+    ("nested/HISTORY.QUEUE-LOCK-journal", b"synthetic"),
     ("settings.txt", _bearer_credential().encode()),
     ("settings.txt", _local_user_path().encode()),
     ("settings.txt", ("/" + "tmp/fixture-user/source.txt").encode()),
@@ -92,6 +94,18 @@ def test_native_bundle_rejects_private_payloads(tmp_path, name, payload):
     file.write_bytes(payload)
     with pytest.raises(PackageScanError, match="forbidden data"):
         scan_native_bundle(tmp_path)
+
+
+def test_queue_lock_rule_does_not_block_benign_documentation(tmp_path):
+    name = "docs/history.queue-locking.md"
+    data = b"Public documentation"
+    scan_package(_write_package(tmp_path, extra_entries={name: data}))
+    root = tmp_path / "package"
+    doc = root / name
+    doc.parent.mkdir(parents=True)
+    doc.write_bytes(data)
+    scan_native_bundle(root)
+    assert scan_source_tree(root, [name]) == 1
 
 
 def test_task_ui_assets_are_scoped_and_history_is_private(tmp_path):
@@ -108,10 +122,11 @@ def test_task_ui_assets_are_scoped_and_history_is_private(tmp_path):
         sheet.parent.mkdir(parents=True)
         sheet.write_bytes(data)
     scan_native_bundle(root)
-    history = root / "history.sqlite3-wal"
-    history.write_bytes(b"test")
-    with pytest.raises(PackageScanError, match="local task history"):
-        scan_source_tree(root, [history.name])
+    for name in ("history.sqlite3-wal", "history.queue-lock", "HISTORY.QUEUE-LOCK-journal"):
+        history = root / name
+        history.write_bytes(b"test")
+        with pytest.raises(PackageScanError, match="local task history"):
+            scan_source_tree(root, [history.name])
 
 
 def test_native_bundle_accepts_public_assets_and_rejects_external_symlink(tmp_path):
@@ -347,6 +362,8 @@ def test_scan_package_rejects_missing_sibling_checksum(tmp_path: Path) -> None:
         "browser-extension/./private.txt",
         "browser-extension/manifest.json:backup",
         "download.part",
+        "_internal/history.queue-lock",
+        "HISTORY.QUEUE-LOCK-journal",
     ],
 )
 def test_scan_package_rejects_private_or_transient_entries(tmp_path: Path, entry: str) -> None:

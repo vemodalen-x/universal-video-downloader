@@ -1,8 +1,15 @@
 # Changelog
 
+## v1.4.1
+
+- Make task buttons act on release, preserve multi-selection and open completed local media on double-click.
+- Add context menus for tasks, media results and input fields. Protect active queues and reject stale or redirected history deletions.
+- Preserve local media, captions and resume caches when removing confirmed records. Exclude queue locks from the release inputs.
+- Target Windows x64 and Linux amd64, with a portable Windows build and SHA-256 manifest.
+
 ## v1.4.0
 
-- Ship a Windows x64 installer and portable ZIP, Linux amd64 DEB, and SHA-256 manifest. No macOS package in this version.
+- Prepare a Windows x64 installer and portable ZIP, Linux amd64 DEB, and SHA-256 manifest. No macOS package in this version.
 
 - Open the task library first, with a status sidebar, searchable virtualized rows, inline actions and a shared transfer bar.
 - Show output preferences before analysis and media choices only after discovery. Respect reduced motion when changing views.

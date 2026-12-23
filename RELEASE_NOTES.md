@@ -1,29 +1,36 @@
-# Universal Video Downloader v1.4.0
+# Universal Video Downloader v1.4.1
 
-新版默认打开下载中心。可按状态、文件名和来源筛选任务，选中后按入队顺序继续下载。临时网络错误会先重试当前文件。已保存视频缺少 HLS WebVTT 字幕时，可以单独补字幕，无需重新下载视频。
+新版默认打开下载中心，可筛选任务、按入队顺序续传，或单独补下载缺失的 HLS WebVTT 字幕。
+
+## 本次更新
+
+- 单击任务查看详情，双击已完成的视频打开本地文件。行尾按钮松手才执行，拖出即可取消。
+- 右键任务可重试、暂停、补字幕或复制保存路径。右键媒体可编辑保存文件名、下载所选项。
+- 可删除单条、多选或筛选范围内的任务记录，保留视频、字幕和续传缓存。记录变更或其他新版窗口正在下载时会阻止删除。
+- 打包检查新增队列锁文件拦截。发布附件不包含本机下载记录、截图或用户配置。
 
 ## 安装与校验
 
-请从本页 Assets 下载所需文件和 `SHA256SUMS-v1.4.0.txt`。先核对与对应文件名同一行的 SHA-256，再安装。
+请从本页 Assets 下载所需文件和 `SHA256SUMS-v1.4.1.txt`。先核对与对应文件名同一行的 SHA-256，再安装。
 
 | 系统 | 下载文件 | 安装方式 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | `UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe` | 运行安装器，安装到当前用户。 |
-| Windows 便携版 | `UniversalVideoDownloader-v1.4.0-windows-x64.zip` | 完整解压，运行 `UniversalVideoDownloader.exe`。 |
-| Ubuntu 22.04+ / Debian 12+ amd64 桌面 | `UniversalVideoDownloader-v1.4.0-linux-amd64.deb` | 使用下方命令安装，从应用菜单启动。 |
+| Windows 10 / 11 x64 | `UniversalVideoDownloader-v1.4.1-windows-x64-setup.exe` | 运行安装器，安装到当前用户。 |
+| Windows 便携版 | `UniversalVideoDownloader-v1.4.1-windows-x64.zip` | 完整解压，运行 `UniversalVideoDownloader.exe`。 |
+| Ubuntu 22.04+ / Debian 12+ amd64 桌面 | `UniversalVideoDownloader-v1.4.1-linux-amd64.deb` | 使用下方命令安装，从应用菜单启动。 |
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\UniversalVideoDownloader-v1.4.0-windows-x64-setup.exe -Algorithm SHA256
-Get-Content .\SHA256SUMS-v1.4.0.txt
+Get-FileHash .\UniversalVideoDownloader-v1.4.1-windows-x64-setup.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS-v1.4.1.txt
 ```
 
 Linux：
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS-v1.4.0.txt
-sudo apt install ./UniversalVideoDownloader-v1.4.0-linux-amd64.deb
+sha256sum --check --ignore-missing SHA256SUMS-v1.4.1.txt
+sudo apt install ./UniversalVideoDownloader-v1.4.1-linux-amd64.deb
 ```
 
 ## 升级与兼容性
