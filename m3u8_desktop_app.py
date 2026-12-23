@@ -25,9 +25,13 @@ from download_queue import (
     _candidate_media_key, _history_retry_candidate_index, _history_retry_source_available, _history_source_url,
 )
 from download_store import TaskStore
-from desktop_ui import ACTIVE, BLUE, FILTERS, INK, LINE, MUTED, RAIL, PageStack, TaskList, Theme, tooltip
+from desktop_ui import (
+    ACTIVE, BLUE, FILTERS, INK, LINE, MUTED, RAIL, PageStack, TaskList, Theme,
+    bind_context, bind_entry_menu, tooltip,
+)
 from share_code_store import ShareCodeStore
 from m3u8_core import (
+    DIRECT_VIDEO_EXTENSIONS,
     BaiduPanDownloadJob,
     CoalescingEventBuffer,
     DirectDownloadJob,
@@ -63,6 +67,9 @@ UI_REFRESH_INTERVAL_MS = 100
 BROWSER_INBOX_INTERVAL_MS = 1000
 MAX_SEGMENT_BLOCKS = 160
 MAX_LOG_LINES = 2000
+PLAYABLE_EXTENSIONS = DIRECT_VIDEO_EXTENSIONS | {
+    ".ts", ".m2ts", ".mpeg", ".mpg", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav",
+}
 BATCH_ITEM_MAX_ATTEMPTS = 3
 BATCH_ITEM_RETRY_BACKOFF_SECONDS = 1.5
 INVALID_SHARE_CODE_ERRORS = frozenset({"pikpak_code_invalid", "baidupan_code_invalid"})
@@ -147,6 +154,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         )
         self.candidates: list[VideoCandidate] = []
         self.current_job: _BackendJob | None = None
+        self._ready_job_id = None
         self.current_candidate: VideoCandidate | None = None
         self.current_record_id = ""
         self.pending_history_retry: DownloadRecord | None = None
@@ -172,6 +180,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._progress_busy = False
         self._progress_paused = False
         self._queue_entries: list[tuple[VideoCandidate, Path, str]] = []
+        self._running_history_ids: set[str] = set()
         self._queue_source = ""
         self._queue_requires_code = False
 
@@ -301,6 +310,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
                  compound="left", bg=RAIL, fg=MUTED).pack(anchor="w", padx=9)
         self._build_download_tab()
         self._build_history_tab()
+        for entry in (*self._input_controls, self.file_name_entry, self.candidate_search,
+                      self.history_search, self.location_entry):
+            if isinstance(entry, ttk.Entry):
+                bind_entry_menu(entry)
         self.main_notebook.select(self.history_tab)
         self.bind_all("<Control-f>", self._focus_search)
         self.bind_all("<Control-n>", self._focus_url)
@@ -501,8 +514,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
         )
         self.candidate_empty_label.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
         self.candidate_tree.bind("<<TreeviewSelect>>", lambda _event: self._sync_selection())
+        self.candidate_tree.bind("<Button-1>", self._candidate_click)
         self.candidate_tree.bind("<Control-a>", self._select_all_candidates)
+        if sys.platform == "darwin":
+            self.candidate_tree.bind("<Command-a>", self._select_all_candidates)
         self.candidate_tree.bind("<Escape>", self._deselect_candidates)
+        self.candidate_context_menu = tk.Menu(self.candidate_tree, tearoff=False)
+        bind_context(self.candidate_tree, self._candidate_context, self._candidate_keyboard_context)
 
         action = ttk.Frame(workspace, style="Surface.TFrame", padding=(16, 0, 0, 0))
         tk.Frame(workspace, bg=LINE, width=1).grid(row=0, column=1, sticky="nsw")
@@ -750,9 +768,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
                                              command=self._retry_visible_history, state=tk.DISABLED)
         self.history_all_button.grid(row=0, column=1, padx=(6, 10))
         self.history_clear_button = ttk.Button(actions, image=self.theme.icon("trash-2"), style="Icon.TButton",
-                                               command=self._clear_completed_history)
+                                               command=self._show_history_clear_menu)
         self.history_clear_button.grid(row=0, column=3)
-        tooltip(self.history_clear_button, "清除已完成和已跳过的记录")
+        tooltip(self.history_clear_button, "清理任务记录")
+        self.history_clear_menu = tk.Menu(self.history_clear_button, tearoff=False)
+        self.history_context_menu = tk.Menu(tab, tearoff=False)
         listing = ttk.Frame(tab)
         listing.grid(row=2, column=0, sticky="nsew")
         listing.columnconfigure(0, weight=1)
@@ -806,6 +826,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.history_tree.see(self.current_record_id)
 
     def _task_action(self, action, row=None):
+        if action == "menu":
+            return self._show_history_context(*row)
+        if action == "delete":
+            self._delete_selected_history()
+            return "break"
         if action == "icon":
             if self.is_downloading and self.current_record_id == row.record_id and not self.pause_button.instate(["disabled"]):
                 return ("play" if self._progress_paused else "pause", "blue")
@@ -815,10 +840,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
         record = self._selected_history()
         if record is None:
             return
-        if len(self.history_tree.selection()) > 1:
+        if action == "open":
+            if len(self.history_tree.selection()) == 1:
+                if _has_media_output(record):
+                    self._open_history_media()
+                else:
+                    self._open_history_output()
+        elif len(self.history_tree.selection()) > 1:
             if not self.history_retry_button.instate(["disabled"]):
                 self._retry_history()
-        elif action == "folder" or self._task_action("icon", record)[0] == "folder-open":
+        elif self._task_action("icon", record)[0] == "folder-open":
             self._open_history_output()
         elif self.is_downloading:
             self._toggle_pause()
@@ -1098,8 +1129,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         keep_cache = self.keep_cache_var.get()
         preferences = self._download_preferences()
         try:
+            self.history_store.protect_queue()
             self._persist_queue(queue, preferences, concurrency, keep_cache, retry_id=retry_id)
         except OSError as exc:
+            self.history_store.release_queue()
             self._show_error(classify_error(exc))
             return
         if len(queue) == 1 and queue[0][0].source_type != "baidupan":
@@ -1128,7 +1161,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         )
         self.download_thread.start()
 
-    def _begin_queue(self, total: int) -> None:
+    def _begin_queue(self, total: int, *, recovery: list[DownloadRecord] | None = None) -> None:
+        # A recovery worker may be about to process rows still labelled as failed.
+        self._running_history_ids = (
+            {r.record_id for r in recovery} if recovery is not None else {entry[2] for entry in self._queue_entries}
+        )
         self.current_candidate = None
         self.current_record_id = ""
         self.current_job = None
@@ -1272,12 +1309,17 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if not plan:
             self.history_detail_var.set("当前范围没有需要继续的任务")
             return
+        try:
+            self.history_store.protect_queue()
+        except OSError as exc:
+            self._show_error(classify_error(exc))
+            return
         self.pending_history_retry = None
         self._queue_entries = []
         self._queue_source = ""
         self._recovering = True
         self._hide_notice()
-        self._begin_queue(len(plan))
+        self._begin_queue(len(plan), recovery=plan)
         self.download_thread = threading.Thread(
             target=self._recovery_worker, args=(plan, self.history_records.copy()), daemon=True,
         )
@@ -1351,12 +1393,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _toggle_pause(self) -> None:
         job = self.current_job
-        if not job:
+        # The worker can switch jobs before Tk receives the next job_ready or pause event.
+        if (not job or id(job) != self._ready_job_id or self.queue_stop_event.is_set()
+                or self.pause_button.instate(["disabled"]) or job.pause_event.is_set() == self._progress_paused):
             return
-        if job.pause_event.is_set():
-            job.pause()
-        else:
+        if self._progress_paused:
             job.resume()
+        else:
+            job.pause()
 
     def _stop_download(self) -> None:
         self.queue_stop_event.set()
@@ -1465,6 +1509,71 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.candidate_tree.focus(iid)
         self.candidate_tree.see(iid)
         self._sync_selection()
+
+    def _candidate_click(self, event):
+        tree = self.candidate_tree
+        if (not (self.is_downloading or self.is_analyzing) and not event.state & 0x0D
+                and tree.identify_region(event.x, event.y) == "nothing" and not tree.identify_row(event.y)):
+            tree.focus_set()
+            return self._deselect_candidates()
+
+    def _candidate_context(self, event):
+        tree = self.candidate_tree
+        if self.is_downloading or self.is_analyzing or tree.identify_region(event.x, event.y) != "cell":
+            return "break"
+        key = tree.identify_row(event.y)
+        if key:
+            tree.focus_set()
+            tree.focus(key)
+            if key not in tree.selection():
+                tree.selection_set(key)
+            self._show_candidate_context(event.x_root, event.y_root)
+        return "break"
+
+    def _candidate_keyboard_context(self, _event):
+        tree = self.candidate_tree
+        selection = tree.selection()
+        if selection and not (self.is_downloading or self.is_analyzing):
+            key = tree.focus() if tree.focus() in selection else selection[0]
+            tree.see(key)
+            bounds = tree.bbox(key)
+            if bounds:
+                self._show_candidate_context(tree.winfo_rootx() + 40, tree.winfo_rooty() + bounds[1] + bounds[3])
+        return "break"
+
+    def _show_candidate_context(self, x, y):
+        tree = self.candidate_tree
+        selection = tree.selection()
+        visible = tree.get_children()
+        source = self.candidates
+        if not selection or self._filter_after_id is not None:
+            return
+        self._sync_selection()
+        menu = self.candidate_context_menu
+        menu.delete(0, tk.END)
+
+        def add(label, callback):
+            def invoke():
+                if (not self.is_downloading and not self.is_analyzing and self._filter_after_id is None
+                        and source is self.candidates and selection == tree.selection() and visible == tree.get_children()):
+                    callback()
+            menu.add_command(label=label, command=invoke)
+
+        if self.analyzed_url and not self.start_button.instate(["disabled"]):
+            add(self.start_button.cget("text"), self._start_download)
+        if not self.file_name_entry.instate(["disabled"]):
+            add("编辑保存文件名", self._edit_candidate_name)
+        add("复制标题", lambda: self._copy_text("\n".join(tree.set(key, "title") for key in selection)))
+        menu.add_separator()
+        if len(visible) > len(selection):
+            add("全选当前结果", self._select_all_candidates)
+        add("取消选择", self._deselect_candidates)
+        menu.tk_popup(x, y)
+
+    def _edit_candidate_name(self):
+        entry = self.file_name_entry
+        entry.focus_set()
+        entry.selection_range(0, len(Path(entry.get()).stem))
 
     def _select_all_candidates(self, _event=None) -> str:
         if self.candidates and not self.is_analyzing and not self.is_downloading:
@@ -1760,6 +1869,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         """Enable only controls supported by the current provider job. @codex-comment"""
 
         self.is_downloading = active
+        if not active:
+            self._running_history_ids = set()
+            if self.__dict__.get("_history_changes") is None:
+                self.history_store.release_queue()
         if hasattr(self, "dock"):
             self._sync_dock()
         self.start_button.configure(state=tk.DISABLED if active else (tk.NORMAL if self.candidates else tk.DISABLED))
@@ -1802,6 +1915,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._stop_download()
             self._show_notice("warning", "任务记录保存失败", "请检查磁盘空间和目录权限。已保留先前的续传记录。")
         finally:
+            if not self.is_downloading:
+                self.history_store.release_queue()
             if self._history_changes:
                 self._refresh_history()
             self._history_changes = None
@@ -1856,6 +1971,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._show_notice("warning", "浏览器伴侣注册失败", str(payload.get("error", "请检查便携包是否完整。")))
         elif event == "job_ready":
             if payload["job"] is self.current_job and not self.queue_stop_event.is_set():
+                self._ready_job_id = id(self.current_job)
                 self._set_downloading_state(True)
         elif event == "queue_resolving":
             self.current_candidate = None
@@ -2445,7 +2561,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         count = sum(r.record_id in selected for r in unfinished)
         visible = sum(r.record_id in self._history_rows for r in unfinished)
         multi = len(selected) > 1
-        action = "补下载字幕" if record and record.status == "subtitle_pending" else "继续下载"
+        action = {"subtitle_pending": "补下载字幕", "failed": "重试下载"}.get(record.status if record else "", "继续下载")
         self.history_retry_button.configure(
             state=tk.NORMAL if idle and count else tk.DISABLED,
             text="继续所选" if multi else action,
@@ -2455,11 +2571,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
             state=tk.NORMAL if idle and visible else tk.DISABLED,
             text=f"继续筛选结果 ({visible})" if filtered else f"继续全部未完成 ({visible})",
         )
-        terminal = any(r.status in {"completed", "skipped"} for r in self.history_records)
-        self.history_clear_button.configure(state=tk.NORMAL if idle and terminal else tk.DISABLED)
+        removable = any(self._can_remove_history(r) for r in self._history_rows.values())
+        self.history_clear_button.configure(state=tk.NORMAL if removable else tk.DISABLED)
         self.history_open_button.configure(state=tk.NORMAL if not multi and record and record.output_path else tk.DISABLED)
         for button, show in (
-            (self.history_all_button, visible and idle), (self.history_clear_button, terminal and idle),
+            (self.history_all_button, visible and idle), (self.history_clear_button, removable),
             (self.history_open_button, not multi), (self.history_retry_button, count and idle),
         ):
             if show:
@@ -2483,6 +2599,19 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _retry_visible_history(self) -> None:
         self._start_history_queue([r for r in self.history_records if r.record_id in self._history_rows])
+
+    def _open_history_media(self) -> None:
+        record = self._selected_history()
+        if not record or not _has_media_output(record):
+            return
+        try:
+            path = Path(record.output_path).resolve(strict=True)
+            if not path.is_file() or not _local_media_path(path):
+                self.history_detail_var.set("不是可打开的本地媒体文件。")
+                return
+            _open_local_path(path)
+        except (OSError, RuntimeError, ValueError):
+            self.history_detail_var.set("无法打开文件，请确认文件位置及默认播放器。")
 
     def _open_history_output(self) -> None:
         record = self._selected_history()
@@ -2584,16 +2713,123 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self._show_notice("info", "继续下载", f"正在从已有进度继续 {Path(record.output_path).name}。")
         self._start_download(retry_id=record.record_id)
 
-    def _clear_completed_history(self) -> None:
-        if self.is_analyzing or self.is_downloading:
+    def _can_remove_history(self, row: DownloadRecord) -> bool:
+        return (
+            row.status not in ACTIVE
+            and row.record_id not in self._running_history_ids
+            and not (self.pending_history_retry and self.pending_history_retry.record_id == row.record_id)
+        )
+
+    def _show_history_context(self, x: int, y: int) -> None:
+        selection = self.history_tree.selection()
+        if not selection:
             return
-        if not messagebox.askyesno("清除任务记录", "清除所有已完成和已跳过的记录？本地文件不会删除。", parent=self):
+        rows = [self._history_rows[key] for key in selection]
+        single = rows[0] if len(rows) == 1 else None
+        menu = self.history_context_menu
+        menu.delete(0, tk.END)
+
+        def add(label, command, enabled=True):
+            def invoke():
+                # Progress may refresh while a native menu is open. Never retarget its actions.
+                if selection != self.history_tree.selection():
+                    return
+                for row in rows:
+                    current = self._history_rows.get(row.record_id)
+                    if not current or current.status != row.status or current.output_path != row.output_path:
+                        return
+                command()
+
+            menu.add_command(label=label, command=invoke, state=tk.NORMAL if enabled else tk.DISABLED)
+
+        if single and _has_media_output(single):
+            add("打开文件", self._open_history_media)
+        if single and self.is_downloading and single.record_id == self.current_record_id:
+            job_id, paused = id(self.current_job), self._progress_paused
+
+            def active():
+                return (self.is_downloading and single.record_id == self.current_record_id
+                        and id(self.current_job) == job_id and not self.queue_stop_event.is_set())
+
+            def toggle():
+                if active() and paused == self._progress_paused and not self.pause_button.instate(["disabled"]):
+                    self._toggle_pause()
+
+            def stop():
+                if active() and messagebox.askyesno(
+                    "停止下载", "停止当前下载和后续排队任务？已下载的文件及续传缓存会保留。",
+                    default=messagebox.NO, parent=self,
+                ) and active():
+                    self._stop_download()
+
+            if self.current_job and not self.pause_button.instate(["disabled"]):
+                add("继续下载" if paused else "暂停下载", toggle)
+            if not self.stop_button.instate(["disabled"]):
+                add("停止整个队列…" if self.queue_total > 1 else "停止下载…", stop)
+        elif not self.history_retry_button.instate(["disabled"]):
+            retry_count = sum(row.status in HISTORY_RETRY_STATES for row in rows)
+            label = self.history_retry_button.cget("text") if single else f"继续所选未完成任务 ({retry_count})"
+            add(label, self._retry_history)
+        if not self.history_open_button.instate(["disabled"]):
+            add("打开文件夹", self._open_history_output)
+        if all(row.output_path for row in rows):
+            add("复制保存路径", lambda: self._copy_text("\n".join(row.output_path for row in rows)))
+        if menu.index(tk.END) is not None:
+            menu.add_separator()
+        add("删除记录…" if single else f"删除所选记录 ({len(selection)})…",
+            self._delete_selected_history, all(self._can_remove_history(row) for row in rows))
+        menu.tk_popup(x, y)
+
+    def _copy_text(self, text: str) -> None:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError:
+            self._show_notice("warning", "复制失败", "剪贴板暂时不可用，请稍后重试。")
+
+    def _delete_selected_history(self) -> None:
+        rows = [self._history_rows[key] for key in self.history_tree.selection()]
+        self._remove_history(rows, "删除所选记录", require_selection=True)
+
+    def _show_history_clear_menu(self) -> None:
+        menu = self.history_clear_menu
+        menu.delete(0, tk.END)
+        rows = [r for r in self._history_rows.values() if self._can_remove_history(r)]
+        for label, finished in (("清除未完成记录", False), ("清除已完成和已跳过记录", True)):
+            group = [r for r in rows if (r.status in {"completed", "skipped"}) == finished]
+            menu.add_command(label=f"{label} ({len(group)})…", state=tk.NORMAL if group else tk.DISABLED,
+                             command=partial(self._remove_history, group, label))
+        button = self.history_clear_button
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _remove_history(self, rows: list[DownloadRecord], title: str, *, require_selection: bool = False) -> None:
+        """Remove confirmed visible records only, preserving all local media and resume data."""
+        if not rows or not all(self._can_remove_history(r) for r in rows):
+            return
+        prompt = f"从当前列表删除 {len(rows)} 条任务记录？\n\n保留视频、字幕和续传缓存。删除后无法从任务列表继续这些下载。"
+        if not messagebox.askyesno(title, prompt, default=messagebox.NO, parent=self):
+            return
+        # A Tk confirmation dialog runs a nested event loop. Recheck before committing.
+        if require_selection and set(self.history_tree.selection()) != {r.record_id for r in rows}:
+            return
+        if not all(self._history_rows.get(r.record_id) == r and self._can_remove_history(r) for r in rows):
             return
         try:
-            self.history_records = TaskStore.project(self.history_store.clear_completed())
+            remaining = self.history_store.delete_records(rows)
         except OSError as exc:
-            self.history_detail_var.set(str(exc))
-            return
+            messagebox.showerror("未删除任务记录", str(exc), parent=self)
+            try:
+                remaining = self.history_store.load()
+            except OSError:
+                return
+        self.history_records = TaskStore.project(remaining, self._running_history_ids)
+        retained = {r.record_id for r in remaining}
+        if not self.is_downloading:
+            self._queue_entries = [entry for entry in self._queue_entries if entry[2] in retained]
+            if self.current_record_id not in retained:
+                self.current_record_id = ""
+                self.locate_button.configure(state=tk.DISABLED)
+        self._sync_queue_retry()
         self._refresh_history()
 
     def _show_error(self, error: UserFacingError) -> None:
@@ -2646,6 +2882,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.destroy()
 
     def destroy(self) -> None:
+        self.history_store.release_queue()
         self.main_notebook.settle()
         self._cancel_progress_motion()
         self.progress.stop()
@@ -2672,7 +2909,21 @@ def _record_change(app: UniversalVideoDownloaderApp, record: DownloadRecord) -> 
         app._refresh_history()
 
 
+def _local_media_path(path: Path) -> bool:
+    return (path.is_absolute() and not path.drive.startswith("\\\\")
+            and ":" not in path.name and path.suffix.lower() in PLAYABLE_EXTENSIONS)
+
+
+def _has_media_output(record: DownloadRecord) -> bool:
+    return (record.status in {"completed", "subtitle_pending"} and record.source_type != "baidupan"
+            and _local_media_path(Path(record.output_path)))
+
+
 def _open_folder(path: Path) -> None:
+    _open_local_path(path)
+
+
+def _open_local_path(path: Path) -> None:
     if sys.platform == "win32":
         os.startfile(path)
         return
