@@ -166,6 +166,68 @@ def test_bottom_button_stays_under_pointer_until_released(window):
         assert tree.selection() == (str(last),)
 
 
+def test_batch_view_scopes_search_retry_and_delete_after_restart(window):
+    app = window
+    records = [
+        replace(row(1), batch_id="a" * 32, batch_index=1, updated_at=5),
+        replace(row(2), batch_id="b" * 32, updated_at=4),
+        replace(row(3, "completed"), batch_id="a" * 32, batch_index=0, updated_at=2),
+        replace(row(4, "stopped"), batch_id="a" * 32, batch_index=2, updated_at=1),
+    ]
+    app.history_store.upsert_many(records)
+    app.history_records = app._load_history()
+    app._refresh_history()
+    app.update()
+    tree = app.history_tree
+    tree.selection_set("1")
+    with patch.object(app.history_context_menu, "tk_popup"):
+        app._show_history_context(0, 0)
+        app.history_context_menu.invoke("查看同批任务*")
+    assert tree.ids == ["3", "1", "4"]
+    assert not tree.selection()
+    assert app.history_title.cget("text") == "本批任务"
+    app.status_menu.invoke("需重试")
+    assert tree.ids == ["1"]
+    with patch.object(app, "_start_history_queue") as retry:
+        app.history_all_button.invoke()
+        assert [r.record_id for r in retry.call_args.args[0]] == ["1"]
+    app.status_menu.invoke("全部状态")
+    app._focus_search()
+    app.history_search.insert(0, "Lesson 4")
+    assert tree.ids == ["4"]
+    with patch.object(app.history_clear_menu, "tk_popup"), patch(
+        "m3u8_desktop_app.messagebox.askyesno", return_value=True
+    ):
+        app.history_clear_button.invoke()
+        app.history_clear_menu.invoke("清除未完成记录*")
+    assert not tree.ids
+    assert {r.record_id for r in app.history_store.load()} == {"1", "2", "3"}
+    app.empty_action.invoke()
+    assert tree.ids == ["3", "1"]
+    assert app.history_title.cget("text") == "本批任务"
+    app.batch_button.invoke()
+    assert set(tree.ids) == {"1", "2", "3"} and not tree.selection()
+
+
+def test_recent_queue_includes_only_recovery_selection_in_execution_order(window):
+    app = window
+    app.history_records = app.history_store.upsert_many([row(1), row(2), row(3)])
+    app._refresh_history()
+    app._begin_queue(2, recovery=[app.history_records[2], app.history_records[0]])
+    try:
+        app.batch_button.invoke()
+        assert app.history_tree.ids == ["3", "1"]
+        app.update()
+        assert app.batch_button.winfo_ismapped()
+        assert app.batch_button.winfo_rootx() + app.batch_button.winfo_width() <= app.filter_button.winfo_rootx()
+        app.nav["全部状态"][0].invoke()
+        assert app.history_tree.ids == ["1", "2", "3"]
+    finally:
+        app._set_downloading_state(False)
+    app.batch_button.invoke()
+    assert app.history_tree.ids == ["3", "1"]
+
+
 def test_double_click_opens_only_finished_media_and_never_retries(window, tmp_path):
     app = window
     saved = tmp_path / "test.MP4"
@@ -206,7 +268,8 @@ def test_history_menu_cannot_switch_targets_or_stop_next_job(window):
     app.current_candidate = VideoCandidate("Clip", "https://example.test/0", "https://example.test/")
     app.current_job = Mock()
     app.current_job.pause_event.is_set.return_value = True
-    app._handle_event("job_ready", {"job": app.current_job})
+    app._queue_index = 1
+    app._handle_event("job_ready", {"job": app.current_job, "defer_request": threading.Event()})
     app._refresh_history()
     tree = app.history_tree
     menu = app.history_context_menu
@@ -228,6 +291,19 @@ def test_history_menu_cannot_switch_targets_or_stop_next_job(window):
         menu.invoke("复制保存路径")
         copy.assert_not_called()
         tree.selection_set("0")
+
+        with patch.object(app.stop_menu, "tk_popup"):
+            app.stop_button.invoke()
+            app.current_job = Mock()
+            app._handle_event("job_ready", {"job": app.current_job, "defer_request": threading.Event()})
+            menu.invoke("暂缓当前项*")
+            app.stop_menu.invoke("暂缓当前项*")
+            app.current_job.stop.assert_not_called()
+            assert not app._defer_request.is_set()
+            app._queue_index = 2
+            app.stop_button.invoke()
+            assert app.stop_menu.entrycget("暂缓当前项*", "state") == "disabled"
+            app._show_history_context(0, 0)
 
         def advance(*args, **kwargs):
             app.current_record_id = "1"
@@ -348,6 +424,43 @@ def test_delete_protects_active_recovery_and_catches_state_change(window):
     assert other.delete_records(other.load()) == []
 
 
+def test_old_batch_stop_menu_cannot_stop_another_queue_in_preparation(window):
+    app = window
+    app._begin_queue(2)
+    with patch.object(app.stop_menu, "tk_popup"), patch(
+        "m3u8_desktop_app.messagebox.askyesno", return_value=True
+    ) as confirm:
+        app.stop_button.invoke()
+        app._handle_event("queue_finished", {"total": 2, "completed": 2})
+        app._begin_queue(2)
+        app.stop_menu.invoke("停止整个队列*")
+        assert not app.queue_stop_event.is_set()
+        confirm.assert_not_called()
+    app._set_downloading_state(False)
+
+
+def test_late_controls_do_not_change_the_next_item(window):
+    app = window
+    app._begin_queue(2)
+    factory = Mock()
+    candidate = VideoCandidate("Clip", "https://example.test/1.mp4", "https://example.test/")
+    app._run_download_attempt(factory, candidate, Path("clip.mp4"))
+    callback = factory.create.call_args.args[2]
+    app._drain_events()
+    app._handle_event("queue_item_started", {
+        "record_id": "2", "candidate": candidate, "output": "next.mp4", "index": 2, "total": 2,
+    })
+    app.current_job = Mock()
+    app._handle_event("job_ready", {"job": app.current_job, "defer_request": threading.Event()})
+    status = app.status_var.get()
+    for event in ("paused", "resumed", "stopping"):
+        callback(event, {})
+        app._drain_events()
+        assert app.status_var.get() == status
+        assert not app._progress_paused
+    app._set_downloading_state(False)
+
+
 def test_live_controls_follow_the_job_across_pages(window):
     app = window
     app.history_records = [row(i, "queued") for i in range(50)]
@@ -375,7 +488,15 @@ def test_live_controls_follow_the_job_across_pages(window):
     assert float(app.progress["value"]) == 45
     app._handle_event("paused", {})
     assert app._task_action("icon", tree.rows["44"]) == ("play", "blue")
-    app.stop_button.invoke()
+    with patch.object(app.stop_menu, "tk_popup"), patch(
+        "m3u8_desktop_app.messagebox.askyesno", side_effect=[False, True]
+    ):
+        app.stop_button.invoke()
+        assert app.stop_menu.entrycget("暂缓当前项*", "state") == "disabled"
+        app.stop_menu.invoke("停止整个队列*")
+        assert not app.queue_stop_event.is_set()
+        app.stop_button.invoke()
+        app.stop_menu.invoke("停止整个队列*")
     assert app.queue_stop_event.is_set() and app.stop_button.instate(["disabled"])
 
 
@@ -468,6 +589,86 @@ def test_results_and_actions_fit_desktop_window(window, size):
         assert 0 <= y < y + w.winfo_height() <= app.winfo_height()
     assert app.candidate_tree.column("title", "width") >= 140
     assert app.start_button.winfo_rooty() + app.start_button.winfo_height() <= app.format_tab.winfo_rooty()
+
+
+def test_defer_paused_file_then_resume_from_range_after_next_download(window):
+    app = window
+    half = 512 * 1024
+    payload = b"a" * half + b"b" * half
+    release = threading.Event()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            offset = int(self.headers.get("Range", "bytes=0-")[6:].split("-")[0])
+            requests.append((self.path, offset))
+            self.send_response(206 if offset else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(payload) - offset))
+            self.send_header("ETag", '"lesson"')
+            if offset:
+                self.send_header("Content-Range", f"bytes {offset}-{len(payload) - 1}/{len(payload)}")
+            self.end_headers()
+            if len(requests) == 1:
+                self.wfile.write(payload[:half])
+                release.wait(8)
+                offset = half
+            self.wfile.write(payload[offset:])
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        app.new_button.invoke()
+        base = f"http://127.0.0.1:{server.server_port}"
+        app.url_var.set(f"{base}/course")
+        app._analysis_url = app.url_var.get()
+        app._on_analysis_done([
+            VideoCandidate(f"Clip {n}", f"{base}/{n}.mp4", app.url_var.get(), source_type="direct")
+            for n in (1, 2)
+        ])
+        app._select_all_candidates()
+        app.start_button.invoke()
+        wait_ui(app, lambda: app._can_defer(app._defer_request) and app.current_bytes_done == half)
+        app.pause_button.invoke()
+        wait_ui(app, lambda: app._progress_paused)
+        app.history_tree.selection_set(app.current_record_id)
+        with patch.object(app.history_context_menu, "tk_popup"):
+            app._show_history_context(0, 0)
+            app.history_context_menu.invoke("暂缓当前项*")
+        release.set()
+        wait_ui(app, lambda: not app.is_downloading)
+        assert not app.queue_stop_event.is_set()
+        assert "暂缓 1" in app.progress_detail_var.get()
+        assert requests == [("/1.mp4", 0), ("/2.mp4", 0)]
+        first, second = sorted(app.history_store.load(), key=lambda r: r.batch_index)
+        assert (first.status, first.error_code, first.bytes_done) == ("stopped", "deferred", half)
+        assert app.batch_button.cget("text") == "最近一批"
+        app.batch_button.invoke()
+        app.status_menu.invoke("已暂缓")
+        assert app.history_tree.ids == [first.record_id]
+        assert app.history_tree.status_label(first) == "已暂缓"
+        app.status_menu.invoke("已停止")
+        assert not app.history_tree.ids
+        app.status_menu.invoke("全部状态")
+        assert not Path(first.output_path).exists()
+        assert second.status == "completed" and Path(second.output_path).read_bytes() == payload
+        app.retry_queue_button.invoke()
+        wait_ui(app, lambda: not app.is_downloading)
+        assert requests[2:] == [("/1.mp4", half)]
+        assert Path(first.output_path).read_bytes() == payload
+        assert all(r.status == "completed" for r in app.history_store.load())
+        assert app.history_tree.ids == [first.record_id, second.record_id]
+        app.status_menu.invoke("已暂缓")
+        assert not app.history_tree.ids
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_create_fail_reopen_and_retry_through_task_action(window, tmp_path, monkeypatch):

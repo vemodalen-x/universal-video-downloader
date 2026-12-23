@@ -1613,6 +1613,47 @@ def test_hls_public_vtt_is_selected_by_default(desktop_ui):
     assert app.embed_subtitle_check.instate(["disabled"])
 
 
+@pytest.mark.parametrize(("result", "expected"), [
+    ("stopped", "deferred"),
+    ("error", "deferred"),
+    ("completed", "completed"),
+    ("pending", "subtitle_pending"),
+    ("stop_all", "stopped"),
+    ("startup_error", "failed"),
+])
+def test_attempt_deferral_respects_terminal_result_and_queue_stop(result, expected):
+    app = SimpleNamespace(queue_stop_event=threading.Event(), event_buffer=CoalescingEventBuffer())
+    candidate = VideoCandidate("Clip", "https://example.test/a.mp4", "https://example.test/")
+
+    def create(_candidate, _path, receive):
+        if result == "startup_error":
+            raise OSError("cannot initialize")
+
+        def run():
+            (event, payload), = app.event_buffer.drain()
+            assert event == "job_ready"
+            payload["defer_request"].set()
+            if result == "error":
+                raise OSError("transfer interrupted")
+            if result == "stop_all":
+                app.queue_stop_event.set()
+                receive("stopped", {})
+            elif result == "pending":
+                receive("completed", {"pending_subtitles": ("en",)})
+            else:
+                receive(result, {})
+
+        return SimpleNamespace(run=run)
+
+    state, detail = UniversalVideoDownloaderApp._run_download_attempt(
+        app, SimpleNamespace(create=create), candidate, Path("a.mp4")
+    )
+    assert state == expected
+    assert app.current_job is None
+    if result == "startup_error":
+        assert isinstance(detail["error"], OSError)
+
+
 def test_stale_job_ready_cannot_replace_active_job():
     latest = object()
     states = []

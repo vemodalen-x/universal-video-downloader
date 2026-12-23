@@ -31,6 +31,12 @@ def desktop_ui(_desktop_window, tmp_path):
     app.current_record_id = ""
     app.partial_export_job = None
     app._queue_entries = []
+    app._batch_view = ()
+    app._recent_batch_ids = ()
+    app._running_history_ids = set()
+    app._queue_index = 0
+    app._defer_request = None
+    app._ready_job = None
     app._queue_source = ""
     app._progress_paused = False
     app.reduce_motion_var.set(False)
