@@ -27,7 +27,7 @@ def release_tag(version: str, pushed_tag: str | None) -> str:
 
 def platforms(tag: str) -> tuple[str, ...]:
     """Only explicitly approved tags exclude macOS; all others require signed DMGs. @codex-comment"""
-    return ("windows-x64", "linux-amd64") if tag in {"v1.4.0", "v1.4.1"} else tuple(PLATFORMS)
+    return ("windows-x64", "linux-amd64") if tag in {"v1.4.0", "v1.4.1", "v1.4.2"} else tuple(PLATFORMS)
 
 
 def matrix(tag: str) -> list[dict[str, str]]:
