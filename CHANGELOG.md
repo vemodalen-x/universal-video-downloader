@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.2
+
+- Defer the active transfer and continue with the next item. Retry deferred tasks later using available resume data.
+- View the current queue or reopen the original batch from history. Scope filtering, retries and record cleanup to visible results.
+- Confirm whole-queue stops and ignore stale controls after a queue or transfer changes.
+- Publish Windows x64 setup and portable builds, a Linux amd64 DEB and the SHA-256 inventory.
+
 ## v1.4.1
 
 - Make task buttons act on release, preserve multi-selection and open completed local media on double-click.
