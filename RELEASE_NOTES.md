@@ -1,6 +1,6 @@
 # Universal Video Downloader v2.0.0
 
-**候选版，尚未正式发布。** 已发布的安装包和校验清单请从 [v1.4.2](https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.4.2) 获取。此分支仅供审查与测试，不能替代签名、安装验证或发布审批。
+本版提供 Windows x64 安装器、便携 ZIP 和 Linux amd64 DEB，不提供 macOS 安装包。升级前请退出旧客户端并备份本地任务记录。
 
 ## 从 v1.4.2 升级的变化
 
@@ -10,10 +10,36 @@
 - 队列：支持延时开始、立即开始、取消定时、标题或时长排序、按来源或日期归档、传输限速。排队时不覆盖已有同名文件，历史续传不改保存位置。
 - 偏好：增加深色外观、减少动效、完成提示音和手动更新检查。仅提供官方发布页入口，不自动下载或执行安装器。
 
+## 安装与校验
+
+请从本页 Assets 下载所需文件和 `SHA256SUMS-v2.0.0.txt`。先核对与对应文件名同一行的 SHA-256，再安装。
+
+| 系统 | 下载文件 | 安装方式 |
+| --- | --- | --- |
+| Windows 10 / 11 x64 | `UniversalVideoDownloader-v2.0.0-windows-x64-setup.exe` | 运行安装器，安装到当前用户。 |
+| Windows 便携版 | `UniversalVideoDownloader-v2.0.0-windows-x64.zip` | 完整解压，运行 `UniversalVideoDownloader.exe`。 |
+| Ubuntu 22.04+ / Debian 12+ amd64 桌面 | `UniversalVideoDownloader-v2.0.0-linux-amd64.deb` | 使用下方命令安装，从应用菜单启动。 |
+
+Windows PowerShell：
+
+```powershell
+Get-FileHash .\UniversalVideoDownloader-v2.0.0-windows-x64-setup.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS-v2.0.0.txt
+```
+
+Linux：
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS-v2.0.0.txt
+sudo apt install ./UniversalVideoDownloader-v2.0.0-linux-amd64.deb
+```
+
+Windows 文件未进行 Authenticode 签名，可能显示“未知发布者”。请核对官方下载来源和 SHA-256。浏览器伴侣、百度网盘连接器和加密记忆提取码仅适用于 Windows；Linux 可手动输入 PikPak 提取码。
+
 ## 兼容与限制
 
 通用 HLS 和 HTTP 直链已更新资源标识。旧版通用记录无法证明版本一致时不会自动继续，即使当前链接没有查询参数；请重新解析、核对来源后另存下载。原记录、缓存和成品保留，有独立站点标识的恢复路径仍会核验后复用。
 
-沿用原任务数据库、分享码存储和缓存。试用前请退出旧客户端并备份本地记录。关闭软件会取消定时，未完成项可手动继续。提取静帧需要 FFmpeg，检查媒体轨道需要 ffprobe。基础检查不能证明视频完整可播，也不替代全片解码或来源提供的校验和。百度网盘等外部工具自管目录与传输。
+沿用原任务数据库、分享码存储和缓存。关闭软件会取消定时，未完成项可手动继续。提取静帧需要 FFmpeg，检查媒体轨道需要 ffprobe。基础检查不能证明视频完整可播，也不替代全片解码或来源提供的校验和。百度网盘等外部工具自管目录与传输。
 
-请仅用于获准保存的内容和非商业研究。遵守当地法律、版权和平台条款，不支持绕过 DRM 或访问控制。详见 [README](README.md) 和 [许可协议](LICENSE)。
+请仅用于获准保存的内容和非商业研究。遵守当地法律、版权和平台条款，不支持绕过 DRM 或访问控制。详见 [README](https://github.com/vemodalen-x/universal-video-downloader/blob/v2.0.0/README.md) 和 [许可协议](https://github.com/vemodalen-x/universal-video-downloader/blob/v2.0.0/LICENSE)。

@@ -11,6 +11,9 @@ version = re.search(r"ProductVersion', u'(\d+\.\d+\.\d+)'", version_info.read_te
 windows = sys.platform == 'win32'
 datas = [('assets/app_icon_v2.ico', 'assets'), ('assets/app_brand_v2_40.png', 'assets'), ('assets/app_icon_v2_64.png', 'assets')]
 datas += [('assets/desktop_ui.png', 'assets'), ('assets/LUCIDE-LICENSE.txt', 'assets')]
+if not windows:
+    # Version checks also need the manifest on platforms without the Windows companion.
+    datas.append(('browser_extension/manifest.json', 'browser-extension'))
 binaries = []
 hiddenimports = []
 EXCLUDED_DATA_SUFFIXES = ('.py', '.pyc', '.dist-info/delvewheel')

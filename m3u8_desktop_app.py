@@ -20,6 +20,7 @@ from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
 from browser_companion import BrowserCandidate, BrowserCompanionError, BrowserInbox
+import desktop_preferences
 from download_queue import (
     HISTORY_RETRY_STATES, RecoveryResolver, SerialQueue, WorkItem, recovery_plan,
     _candidate_media_key, _history_retry_candidate_index, _history_retry_source_available, _history_source_url,
@@ -3511,6 +3512,8 @@ def _open_browser_extensions_page() -> bool:
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--smoke-test"]:
+        if not desktop_preferences._current_version():
+            raise SystemExit("Desktop version metadata missing or invalid")
         with tempfile.TemporaryDirectory(prefix="downloader-smoke-") as directory:
             app = UniversalVideoDownloaderApp(data_dir=Path(directory))
             app.withdraw()
