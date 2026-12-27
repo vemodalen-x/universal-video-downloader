@@ -152,6 +152,14 @@ CHECK_INDEX = (
     ("hook", "hook e2e: telemetry recorded blocks + session_start"),
     ("git", "pre-commit e2e: staged secret exits 1 + reason"),
     ("git", "pre-commit e2e: range with multiple task scopes exits 0"),
+    ("git", "range receipt: verified siblings pass real push hook"),
+    ("git", "range receipt: omitted sibling blocked"),
+    ("git", "range receipt: different base blocked"),
+    ("git", "range receipt: local reuse blocked"),
+    ("git", "range receipt: dirty tracked file blocked"),
+    ("git", "range receipt: invalid range fails verification"),
+    ("git", "range receipt: changed HEAD blocked"),
+    ("git", "range receipt: failed build blocked"),
     ("hook", "hook e2e: task-approved destructive cmd allowed + logged"),
     ("hook", "hook e2e: Stop below acceptance -> exit 0 + reminder"),
     ("hook", "hook e2e: Stop/SubagentStop telemetry recorded"),
@@ -632,8 +640,10 @@ def run_git_checks(r):
           lambda g: p.returncode == 1 and "secret-scan" in g)
     remove_tree(d)
 
-    d = sandbox()
+    d = sandbox(cfg_sub=[(r'(?m)^(\s*build:\s*)""', r'\1python3 --version')])
     install_precommit_fixture(d)
+    shutil.copy2(os.path.join(ROOT, "enforcement", "ci", "pre-push"),
+                 os.path.join(d, "enforcement", "ci", "pre-push"))
     subprocess.run(["git", "config", "user.email", "eval@example.invalid"], cwd=d, check=True)
     subprocess.run(["git", "config", "user.name", "VEMO Eval"], cwd=d, check=True)
     subprocess.run(["git", "commit", "--allow-empty", "-m", "base"], cwd=d,
@@ -665,6 +675,51 @@ def run_git_checks(r):
                        env=child_env(VEMO_DIFF_RANGE=f"{base}...HEAD"))
     r.chk("git", "pre-commit e2e: range with multiple task scopes exits 0", p.stdout + p.stderr,
           lambda g: p.returncode == 0)
+
+    def ci(*cmd, compare=f"{base}...HEAD"):
+        return subprocess.run(cmd, cwd=d, input="", capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              env=child_env(VEMO_ROOT=d, VEMO_DIFF_RANGE=compare))
+
+    verify = [sys.executable, VAL, "verify-run"]
+    push = [BASH, "enforcement/ci/pre-push"]
+    receipt = ci(*verify)
+    p = ci(*push)
+    r.chk("git", "range receipt: verified siblings pass real push hook", receipt.stdout + p.stdout + p.stderr,
+          lambda g: receipt.returncode == p.returncode == 0 and g.startswith("pass"))
+    p = ci(sys.executable, VAL, "gate-check", "--gate", "acceptance-before-push",
+           "--task-file", "tasks/T1.md")
+    r.chk("git", "range receipt: omitted sibling blocked", p.stdout, "receipt-task-mismatch")
+    p = ci(*push, compare="HEAD~1...HEAD")
+    r.chk("git", "range receipt: different base blocked", p.stderr,
+          lambda g: p.returncode == 1 and "receipt-range-mismatch" in g)
+    p = ci(sys.executable, VAL, "gate-check", "--gate", "acceptance-before-push",
+           "--task-file", "tasks/T2.md", compare="")
+    r.chk("git", "range receipt: local reuse blocked", p.stdout, "receipt-range-mismatch")
+    source = os.path.join(d, "src", "core", "x.py")
+    with open(source, "w", encoding="utf-8") as stream:
+        stream.write("x = 2\n")
+    p = ci(*verify)
+    r.chk("git", "range receipt: dirty tracked file blocked", p.stdout,
+          lambda g: p.returncode != 0)
+    with open(source, "w", encoding="utf-8") as stream:
+        stream.write("x = 1\n")
+    p = ci(*verify, compare="missing-ref...HEAD")
+    r.chk("git", "range receipt: invalid range fails verification", p.stdout,
+          lambda g: p.returncode != 0)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "next"], cwd=d,
+                   capture_output=True, check=True)
+    p = ci(*push)
+    r.chk("git", "range receipt: changed HEAD blocked", p.stderr,
+          lambda g: p.returncode == 1 and "receipt-range-mismatch" in g)
+    with open(os.path.join(d, "vemo.config.yaml"), encoding="utf-8") as stream:
+        cfg = stream.read().replace("python3 --version", "python3 missing_build.py")
+    with open(os.path.join(d, "vemo.config.yaml"), "w", encoding="utf-8") as stream:
+        stream.write(cfg)
+    receipt = ci(*verify)
+    p = ci(*push)
+    r.chk("git", "range receipt: failed build blocked", receipt.stdout + p.stderr,
+          lambda g: receipt.returncode == p.returncode == 1 and "receipt-failed" in g)
     remove_tree(d)
 
 

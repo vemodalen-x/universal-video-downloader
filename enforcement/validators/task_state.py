@@ -479,7 +479,41 @@ def _read_receipt():
         return None
 
 
-def _acceptance_gate_result(fm, cfg):
+def _verification_range():
+    """Bind a project-wide CI run to the exact Git comparison and live task files."""
+    comparison = os.environ.get("VEMO_DIFF_RANGE")
+    if not comparison:
+        return None
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8")
+
+    match = re.fullmatch(r"(.+?)(\.{2,3})HEAD", comparison)
+    if not match:
+        raise ValueError("Expected a Git comparison ending at HEAD")
+    ref, operator = match.groups()
+    base = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+    head = git("rev-parse", "--verify", "HEAD^{commit}").strip()
+    git("diff", "--quiet", head, "--")
+    paths = git("diff", "--name-only", "-z", "--diff-filter=d", base + operator + head, "--", "tasks")
+    tasks = {}
+    for path in paths.split("\0"):
+        if not path.endswith(".md") or path.startswith(("tasks/_", "tasks/Archive/")):
+            continue
+        fm = _parse_front_matter(os.path.join(ROOT, path))
+        if not fm or not fm.get("id"):
+            raise ValueError("Invalid task in verification range")
+        if fm.get("state") == "Archived":
+            continue
+        if os.path.basename(path).startswith("_") or os.path.islink(os.path.join(ROOT, path)):
+            raise ValueError("Ambiguous task path in verification range")
+        tasks[path] = fm["id"]
+    if len(set(tasks.values())) != len(tasks):
+        raise ValueError("Duplicate task IDs in verification range")
+    return {"base": base, "operator": operator, "head": head, "tasks": tasks}
+
+
+def _acceptance_gate_result(fm, cfg, verification_range=None):
     """acceptance-before-push for ONE task (gate_check loops every task in the checked set —
     a multi-task push range must not let non-first tasks ride through unchecked)."""
     risk = str(fm.get("risk") or "R0")
@@ -506,7 +540,12 @@ def _acceptance_gate_result(fm, cfg):
                 rcpt = _read_receipt()
                 if not rcpt:
                     return "block:no-verify-receipt (paths.build/smoke configured — run `vemo verify` so the gate gets executed ground truth)"
-                if str(rcpt.get("task")) not in (str(fm.get("id")), "adhoc"):
+                if rcpt.get("range") != verification_range:
+                    return "block:receipt-range-mismatch (re-run verification for this comparison)"
+                if verification_range and verification_range["tasks"]:
+                    if fm.get("id") not in verification_range["tasks"].values():
+                        return "block:receipt-task-mismatch (task outside verified range)"
+                elif str(rcpt.get("task")) not in (str(fm.get("id")), "adhoc"):
                     return "block:receipt-task-mismatch (receipt is for '%s', checked task is '%s' — re-run `vemo verify`)" % (rcpt.get("task"), fm.get("id"))
                 if rcpt.get("build_exit") not in (0, None) or rcpt.get("smoke_exit") not in (0, None):
                     return "block:receipt-failed (verify-run recorded build_exit=%s smoke_exit=%s)" % (rcpt.get("build_exit"), rcpt.get("smoke_exit"))
@@ -527,13 +566,22 @@ def _acceptance_gate_result(fm, cfg):
 
 
 def gate_check(gate, session=None, task_files=None):
+    verification_range = _verification_range() if gate == "acceptance-before-push" else None
+    if verification_range and verification_range["tasks"]:
+        expected = verification_range["tasks"]
+        if task_files:
+            supplied = {os.path.relpath(p, ROOT).replace(os.sep, "/"): fm.get("id")
+                        for p, fm in _tasks_from_files(task_files)}
+            if supplied != expected:
+                return "block:receipt-task-mismatch (check every task in the comparison)"
+        task_files = list(expected)
     tasks = _task_context(task_files, session)
     if not tasks:
         return "block:no-active-task"
     if gate == "acceptance-before-push":
         cfg = _load_config()
         for _, fm in tasks:
-            v = _acceptance_gate_result(fm, cfg)
+            v = _acceptance_gate_result(fm, cfg, verification_range)
             if v != "ok":
                 return v if len(tasks) == 1 else "%s [task=%s]" % (v, fm.get("id"))
         return "ok"
@@ -569,6 +617,9 @@ def verify_run(session=None):
         return "no-build-configured (set paths.build / paths.smoke in vemo.config.yaml)"
     act = _active_task(session)
     task_id = act[1].get("id") if act else "adhoc"
+    verification_range = _verification_range()
+    if verification_range and verification_range["tasks"]:
+        task_id = "ci-range"
     os.makedirs(RUN_DIR, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_rel = os.path.join(".vemo", "run", "%s-%s.log" % (task_id, ts))
@@ -584,6 +635,10 @@ def verify_run(session=None):
             exits[name + "_exit"] = p.returncode
             log.write("[exit %d]\n" % p.returncode); log.flush()
     receipt = {"ts": ts, "task": task_id, "log": log_rel, **exits}
+    if verification_range:
+        if verification_range != _verification_range():
+            return "FAIL: verification range changed during build"
+        receipt["range"] = verification_range
     json.dump(receipt, open(RECEIPT, "w", encoding="utf-8"), indent=2)
     ok = all(v in (0, None) for v in exits.values())
     return "%s build_exit=%s smoke_exit=%s log=%s receipt=.vemo/run/receipt.json" % (
