@@ -13,6 +13,7 @@ from tools.release_plan import matrix, release_tag, write_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v1.4.2"
+CANDIDATE = "v2.0.0"
 PACKAGES = (
     f"UniversalVideoDownloader-{TAG}-windows-x64-setup.exe",
     f"UniversalVideoDownloader-{TAG}-windows-x64.zip",
@@ -25,7 +26,7 @@ def test_previews_and_tags_use_same_builders(monkeypatch):
     output = subprocess.check_output([sys.executable, str(ROOT / "tools/release_plan.py")], text=True)
     key, _, data = output.strip().partition("=")
     version = json.loads((ROOT / "browser_extension/manifest.json").read_text(encoding="utf-8"))["version"]
-    assert key == "matrix" and json.loads(data) == matrix(release_tag(version, TAG))
+    assert key == "matrix" and json.loads(data) == matrix(release_tag(version, CANDIDATE))
     for tag in ("v1.4.0", "v1.4.1", TAG):
         assert matrix(tag) == [{"runner": "windows-2022", "platform": "windows-x64"},
                                {"runner": "ubuntu-22.04", "platform": "linux-amd64"}]
@@ -34,7 +35,7 @@ def test_previews_and_tags_use_same_builders(monkeypatch):
 @pytest.mark.parametrize("asset", ["version_info.txt", "bridge_version_info.txt"])
 def test_windows_versions_match_tag(asset):
     metadata = (ROOT / "assets" / asset).read_text(encoding="utf-8")
-    version = TAG[1:]
+    version = CANDIDATE[1:]
     parts = tuple(map(int, version.split("."))) + (0,)
     for field in ("filevers", "prodvers"):
         assert f"{field}={parts}" in metadata
@@ -42,13 +43,13 @@ def test_windows_versions_match_tag(asset):
     assert f"StringStruct(u'ProductVersion', u'{version}')" in metadata
 
 
-@pytest.mark.parametrize("version,ref", [(TAG[1:], "v1.4.1"), (TAG[1:], TAG + "-rc1"), ("../bad", None)])
+@pytest.mark.parametrize("version,ref", [(TAG[1:], "v1.4.1"), (TAG[1:], TAG + "-rc1"), (CANDIDATE[1:], TAG), ("../bad", None)])
 def test_wrong_tag_cannot_dispatch(version, ref):
     with pytest.raises(ValueError):
         release_tag(version, ref)
 
 
-@pytest.mark.parametrize("tag", ["v1.3.0", "v1.4.3", "v1.4.20", "v1.5.0"])
+@pytest.mark.parametrize("tag", ["v1.3.0", "v1.4.3", "v1.4.20", "v1.5.0", CANDIDATE])
 def test_other_versions_still_require_both_mac_packages(tmp_path, tag):
     assert matrix(tag)[2:] == [{"runner": "macos-15", "platform": "macos-arm64"},
                               {"runner": "macos-15-intel", "platform": "macos-x86_64"}]
@@ -92,7 +93,9 @@ def test_exact_inventory_and_linked_hashes(tmp_path, case):
 def test_download_links_and_notes_match_release():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-    assert notes.startswith(f"# Universal Video Downloader {TAG}\n")
+    assert notes.startswith(f"# Universal Video Downloader {CANDIDATE}\n")
+    assert "尚未正式发布" in notes and f"/releases/tag/{TAG}" in notes
+    assert f"/releases/download/{CANDIDATE}/" not in readme + notes
     assert f"/releases/tag/{TAG}\n" in readme
     for name in (*PACKAGES, f"SHA256SUMS-{TAG}.txt"):
-        assert f"/releases/download/{TAG}/{name}" in readme and name in notes
+        assert f"/releases/download/{TAG}/{name}" in readme

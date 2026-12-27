@@ -180,6 +180,15 @@ def run(capture_dir: Path | None = None) -> None:
                     assert_visible(control)
                 assert "Connection timed out" in app.history_detail_var.get()
                 capture(app, capture_dir, "history-recovery.png")
+                app.details_button.invoke()
+                for dark in (False, True):
+                    app._apply_preferences(desktop.DesktopPreferences(dark=dark, notify=False))
+                    app.update()
+                    for control in (app.inspector, app.inspector.note, app.details_button, app.history_tree):
+                        assert_visible(control)
+                    capture(app, capture_dir, "details-dark.png" if dark else "details.png")
+                app.details_button.invoke()
+                app._apply_preferences(desktop.DesktopPreferences(notify=False))
 
                 app.log_button.invoke()
                 app.main_notebook.settle()

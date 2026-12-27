@@ -12,13 +12,13 @@ import pytest
 
 import m3u8_core
 import m3u8_desktop_app
+from desktop_services import _available_output_path, _duplicate_queue_indices
 from m3u8_core import CoalescingEventBuffer, DownloadPreferences, DownloadRecord, HlsError, SubtitleTrack, VideoCandidate
 from m3u8_desktop_app import (
     MAX_LOG_LINES,
     MAX_SEGMENT_BLOCKS,
     UI_REFRESH_INTERVAL_MS,
     UniversalVideoDownloaderApp,
-    _available_output_path,
     _browser_companion_installed_extension_path,
     _browser_companion_package_paths,
     _candidate_format_label,
@@ -27,7 +27,6 @@ from m3u8_desktop_app import (
     _candidate_summary,
     _default_suffix_for_candidate,
     _deduplicate_candidates,
-    _duplicate_queue_indices,
     _filter_duplicate_queue,
     _history_type_label,
     _history_status_label,
@@ -830,6 +829,7 @@ def test_download_queue_continues_after_an_item_fails(monkeypatch, tmp_path) -> 
             if self.url.endswith("one"):
                 self.callback("fatal", {"message": "synthetic failure"})
             else:
+                self.output_path.write_bytes(b"media")
                 self.callback("completed", {"output": str(self.output_path)})
 
         def stop(self) -> None:
@@ -884,6 +884,7 @@ def test_download_queue_retries_current_item_until_it_succeeds(monkeypatch, tmp_
             if self.url.endswith("one") and attempts[self.url] < 3:
                 self.callback("fatal", {"message": "synthetic connection failure"})
             else:
+                self.output_path.write_bytes(b"media")
                 self.callback("completed", {"output": str(self.output_path)})
 
         def stop(self) -> None:
@@ -972,6 +973,7 @@ def test_download_queue_does_not_retry_permanent_item_error(monkeypatch, tmp_pat
             if self.url.endswith("one"):
                 self.callback("fatal", {"error": HlsError("PikPak 提取码错误。")})
             else:
+                self.output_path.write_bytes(b"media")
                 self.callback("completed", {"output": str(self.output_path)})
 
         def stop(self) -> None:
@@ -1016,6 +1018,7 @@ def test_download_queue_forwards_confirmed_overwrite_to_ytdlp(monkeypatch, tmp_p
             self.callback = callback
 
         def run(self) -> None:
+            self.output_path.write_bytes(b"media")
             self.callback("completed", {"output": str(self.output_path)})
 
     monkeypatch.setattr(m3u8_desktop_app, "YouTubeDownloadJob", FakeJob)
@@ -1217,6 +1220,7 @@ def test_pikpak_download_uses_resumable_direct_job(monkeypatch, tmp_path, refres
         def run(self) -> None:
             if self.url_refresher:
                 captured["refreshed_url"] = self.url_refresher()
+            self.output_path.write_bytes(b"media")
             self.callback("completed", {"output": str(self.output_path)})
 
     def fake_refresh(candidate, source_url: str, access_code: str, callback) -> VideoCandidate:
@@ -1729,6 +1733,7 @@ def test_completed_history_uses_actual_output_and_clears_failure(tmp_path):
 
 def test_segment_batch_repaints_each_block_once():
     app = object.__new__(UniversalVideoDownloaderApp)
+    app.theme = SimpleNamespace(color=lambda value: value)
     app.segment_total = 64000
     app.segment_block_count = MAX_SEGMENT_BLOCKS
     app.segment_status = {}

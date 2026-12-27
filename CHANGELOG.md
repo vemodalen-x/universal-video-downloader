@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.0.0 (candidate, unpublished)
+
+- v1.5 milestone: bounded link rediscovery and read-only checks of completed files.
+- v1.6 milestone: media filters, track details and opt-in still previews.
+- v1.7 milestone: delayed starts, archive planning, ordering and transfer limits.
+- v1.8 milestone: desktop preferences, light/dark themes and manual release checks.
+- v2.0 integration: selected-task inspector, shared planning services and lower navigation repaint cost.
+
+These milestones are development commits, not separate public releases.
+
 ## v1.4.2
 
 - Defer the active transfer and continue with the next item. Retry deferred tasks later using available resume data.
