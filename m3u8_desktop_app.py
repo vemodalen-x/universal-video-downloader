@@ -13,18 +13,27 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from tkinter.scrolledtext import ScrolledText
 import tkinter as tk
 from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
 from browser_companion import BrowserCandidate, BrowserCompanionError, BrowserInbox
+import desktop_preferences
 from download_queue import (
     HISTORY_RETRY_STATES, RecoveryResolver, SerialQueue, WorkItem, recovery_plan,
     _candidate_media_key, _history_retry_candidate_index, _history_retry_source_available, _history_source_url,
 )
 from download_store import TaskStore
+from desktop_services import (
+    _completed_media_keys, _deduplicate_candidates, _default_suffix_for_candidate,
+    _filter_duplicate_queue, _plan_output_paths, checked_result,
+)
+from desktop_preferences import DesktopPreferences, load_preferences, save_preferences, show_preferences
+from media_preview import filter_candidates, show_local_preview, show_preview
+from task_inspector import TaskInspector
+from transfer_policy import plan_queue, recheck_destination
 from desktop_ui import (
     ACTIVE, BLUE, FILTERS, INK, LINE, MUTED, RAIL, PageStack, TaskList, Theme,
     bind_context, bind_entry_menu, tooltip,
@@ -58,6 +67,7 @@ from m3u8_core import (
     refresh_pikpak_candidate,
     sanitize_file_name,
     save_hls_subtitles,
+    subtitle_limiter,
 )
 
 
@@ -90,16 +100,18 @@ class _QueueJobFactory:
     share_source_url: str
     share_access_code: str
     overwrite_existing: bool
+    bandwidth_limit: int = 0
 
     def create(self, candidate: VideoCandidate, output: Path, callback: EventCallback) -> _BackendJob:
         if candidate.source_type == "baidupan":
             return BaiduPanDownloadJob(candidate.source_url, output, access_code=self.share_access_code, callback=callback)
 
+        rate = {"bandwidth_limit": self.bandwidth_limit} if self.bandwidth_limit else {}
         referer = self.referer_override or candidate.referer or candidate.source_url
         if candidate.source_type in {"youtube", "ytdlp"}:
             return YouTubeDownloadJob(
                 candidate.url, output, concurrency=self.concurrency, referer=referer, callback=callback,
-                preferences=self.preferences, overwrite_existing=self.overwrite_existing,
+                preferences=self.preferences, overwrite_existing=self.overwrite_existing, **rate,
             )
 
         headers = make_headers(referer)
@@ -109,7 +121,7 @@ class _QueueJobFactory:
                 refresh = partial(self._refresh_pikpak_url, candidate, callback)
             return DirectDownloadJob(
                 candidate.url, output, headers=headers, callback=callback, url_refresher=refresh,
-                resume_key=candidate.media_id or _candidate_media_key(candidate),
+                resume_key=candidate.media_id or _candidate_media_key(candidate), **rate,
             )
 
         languages = self.preferences.subtitle_languages
@@ -124,7 +136,7 @@ class _QueueJobFactory:
             playlist=load_best_media_playlist(candidate.url, headers=headers), output_path=output,
             headers=headers, concurrency=self.concurrency, keep_cache=self.keep_cache, callback=callback,
             resume_key=_candidate_media_key(candidate), source_page=candidate.source_url, subtitles=tracks,
-            overwrite_existing=self.overwrite_existing,
+            overwrite_existing=self.overwrite_existing, **rate,
         )
 
     def _refresh_pikpak_url(self, candidate: VideoCandidate, callback: EventCallback) -> str:
@@ -162,6 +174,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.current_record_id = ""
         self.pending_history_retry: DownloadRecord | None = None
         self.download_thread: threading.Thread | None = None
+        self._scheduled_timer = None
+        self._scheduled_at = 0.0
+        self._queue_rate = 0
         self.partial_export_job: DownloadJob | None = None
         self.queue_stop_event = threading.Event()
         self.queue_total = 0
@@ -191,6 +206,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
         self._recovering = False
         self.history_store = TaskStore(default_history_path() if data_dir is None else data_dir / "history.json")
+        self.preferences_path = self.history_store.path.parent / "desktop_preferences.json"
+        self.settings = load_preferences(self.preferences_path)
         self.share_code_store = ShareCodeStore(self.history_store.path.parent / "share_codes")
         self.history_records = self._load_history()
         self.last_history_write = 0.0
@@ -233,10 +250,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.history_detail_var = tk.StringVar(value="请选择任务查看状态")
         self.candidate_query_var = tk.StringVar()
         self.candidate_sort_var = tk.StringVar(value="原始顺序")
-        self.reduce_motion_var = tk.BooleanVar(value=False)
+        self.reduce_motion_var = tk.BooleanVar(value=self.settings.reduce_motion)
 
         self._configure_style()
         self._build_ui()
+        if self.settings.dark:
+            self.theme.set_dark(True)
         self.url_var.trace_add("write", self._on_source_changed)
         self.candidate_query_var.trace_add("write", self._schedule_candidate_filter)
         self._sync_input_controls()
@@ -306,8 +325,11 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.log_button.pack(fill="x", pady=2)
         ttk.Button(tools, text="下载目录", image=self.theme.icon("folder"), style="Rail.TButton",
                    command=self._open_output_dir).pack(fill="x", pady=2)
-        ttk.Button(tools, text="下载设置", image=self.theme.icon("settings-2"), style="Rail.TButton",
+        ttk.Button(tools, text="连接与缓存", image=self.theme.icon("settings-2"), style="Rail.TButton",
                    command=self._toggle_advanced).pack(fill="x", pady=2)
+        self.preferences_button = ttk.Button(tools, text="偏好设置", image=self.theme.icon("sliders-horizontal"),
+                                             style="Rail.TButton", command=self._preferences)
+        self.preferences_button.pack(fill="x", pady=2)
         tk.Frame(tools, bg="#E0E3E8", height=1).pack(fill="x", padx=10, pady=12)
         ready = bool(shutil.which("ffmpeg"))
         tk.Label(tools, text=" FFmpeg 已就绪" if ready else " FFmpeg 未检测到", font=self.theme.face(12),
@@ -337,11 +359,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _update_navigation(self):
         view = self.main_notebook.select()
+        state = (view, self.history_filter_var.get(), bool(self._batch_view), self.theme.dark)
+        if getattr(self, "_nav_style_state", None) == state:
+            return
+        self._nav_style_state = state
         for key, (btn, badge, icon) in self.nav.items():
             active = view == self.history_tab and not self._batch_view and self.history_filter_var.get() == key
             btn.configure(style="Selected.TButton" if active else "Rail.TButton",
                           image=self.theme.icon(icon, "blue" if active else "ink"))
-            badge.configure(bg="#DFECFF" if active else RAIL, fg=BLUE if active else MUTED)
+            badge.configure(bg=self.theme.color("#DFECFF" if active else RAIL),
+                            fg=self.theme.color(BLUE if active else MUTED))
         logging = view == self.log_tab
         self.log_button.configure(style="Selected.TButton" if logging else "Rail.TButton",
                                   image=self.theme.icon("scroll-text", "blue" if logging else "ink"))
@@ -490,6 +517,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.candidate_sort = ttk.Combobox(search_row, textvariable=self.candidate_sort_var,
                                           values=("原始顺序", "标题升序", "标题降序"), state="readonly", width=10)
         self.candidate_sort.grid(row=0, column=2, padx=(8, 0))
+        self.preview_button = ttk.Button(search_row, text="预览", image=self.theme.icon("play", "blue"),
+                                         style="Link.TButton", command=self._preview_candidate, state=tk.DISABLED)
+        self.preview_button.grid(row=0, column=3, padx=(6, 0))
+        tooltip(self.candidate_search, "按标题、画质、格式、来源或字幕语言筛选")
         self.candidate_sort.bind("<<ComboboxSelected>>", lambda _event: self._apply_candidate_filter())
         ttk.Label(candidates_frame, textvariable=self.selection_var, style="Muted.TLabel", width=1).grid(
             row=2, column=0, sticky="ew", pady=(10, 12))
@@ -594,9 +625,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
         ttk.Separator(action).grid(row=6, column=0, sticky=tk.EW, pady=4)
 
-        self.start_button = ttk.Button(action, text="开始下载", image=self.theme.icon("download", "white"),
+        launch = ttk.Frame(action)
+        launch.grid(row=7, column=0, sticky="ew")
+        launch.columnconfigure(0, weight=1)
+        self.start_button = ttk.Button(launch, text="开始下载", image=self.theme.icon("download", "white"),
                                        style="Primary.TButton", command=self._start_download, state=tk.DISABLED)
-        self.start_button.grid(row=7, column=0, sticky=tk.EW)
+        self.start_button.grid(row=0, column=0, sticky=tk.EW)
+        self.schedule_button = ttk.Button(launch, image=self.theme.icon("clock-3"), style="Icon.TButton",
+                                          command=self._schedule_download, state=tk.DISABLED)
+        self.schedule_button.grid(row=0, column=1, padx=(6, 0))
+        tooltip(self.schedule_button, "定时开始下载")
         self.dock = ttk.Frame(self.body, padding=(24, 12, 24, 16))
         self.dock.grid(row=2, column=0, sticky="ew")
         self.dock.columnconfigure(0, weight=1)
@@ -620,6 +658,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.pause_button = ttk.Button(controls, text="暂停", image=self.theme.icon("pause"),
                                        style="Compact.TButton", command=self._toggle_pause, state=tk.DISABLED)
         self.pause_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.start_now_button = ttk.Button(controls, text="立即开始", style="Compact.TButton",
+                                           image=self.theme.icon("play"), command=self._start_now)
+        self.start_now_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.start_now_button.grid_remove()
         self.stop_button = ttk.Button(controls, text="停止", image=self.theme.icon("square", "red"),
                                       style="CompactDanger.TButton", command=self._request_stop, state=tk.DISABLED)
         self.stop_button.grid(row=0, column=1, sticky="ew")
@@ -787,13 +829,17 @@ class UniversalVideoDownloaderApp(tk.Tk):
         listing.columnconfigure(0, weight=1)
         listing.rowconfigure(1, weight=1)
         self.history_line = tk.Frame(listing, bg=LINE, height=1)
-        self.history_line.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.history_line.grid(row=0, column=0, columnspan=3, sticky="ew")
         self.history_tree = TaskList(listing, self.theme, self._sync_history_actions, self._task_action,
                                      _history_record_label, _history_type_label, _format_size)
         self.history_tree.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(listing, orient="vertical", command=self.history_tree.scroll)
         scroll.grid(row=1, column=1, sticky="ns")
         self.history_tree.configure(yscrollcommand=scroll.set)
+        self.inspector = TaskInspector(listing, self.theme, self.event_buffer, self._preview_local)
+        self.history_tree.bind("<Control-i>", self._toggle_details)
+        if sys.platform == "darwin":
+            self.history_tree.bind("<Command-i>", self._toggle_details)
 
         self.empty = ttk.Frame(listing)
         self.empty_label = ttk.Label(self.empty, style="Empty.TLabel", compound="top", anchor="center")
@@ -804,7 +850,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.selection_bar = inspector = ttk.Frame(tab, padding=(24, 0, 24, 14))
         inspector.grid(row=3, column=0, sticky="ew")
         inspector.columnconfigure(0, weight=1)
-        tk.Frame(inspector, bg=LINE, height=1).grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        tk.Frame(inspector, bg=LINE, height=1).grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 12))
         self.history_detail_label = ttk.Label(inspector, textvariable=self.history_detail_var, style="Body.TLabel",
                                               width=1, wraplength=480)
         self.history_detail_label.grid(row=1, column=0, sticky="ew", padx=(0, 14))
@@ -814,13 +860,16 @@ class UniversalVideoDownloaderApp(tk.Tk):
         location = ttk.Entry(inspector, textvariable=self.location_var, state="readonly", width=1)
         location.grid(row=2, column=0, sticky="ew", padx=(0, 14), pady=(5, 0))
         self.location_entry = location
+        self.details_button = ttk.Button(inspector, text="详情", image=self.theme.icon("list-checks"),
+                                         command=self._toggle_details)
+        self.details_button.grid(row=1, column=1, rowspan=2, padx=(0, 8))
         self.history_open_button = ttk.Button(inspector, text="打开文件夹", image=self.theme.icon("folder-open"),
                                               command=self._open_history_output, state=tk.DISABLED)
-        self.history_open_button.grid(row=1, column=1, rowspan=2, padx=(0, 8))
+        self.history_open_button.grid(row=1, column=2, rowspan=2, padx=(0, 8))
         self.history_retry_button = ttk.Button(inspector, text="继续下载", style="Primary.TButton",
                                                image=self.theme.icon("play", "white"), command=self._retry_history,
                                                state=tk.DISABLED)
-        self.history_retry_button.grid(row=1, column=2, rowspan=2)
+        self.history_retry_button.grid(row=1, column=3, rowspan=2)
         self.selection_bar.grid_remove()
 
     def _show_status_menu(self):
@@ -942,6 +991,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.file_name_entry.configure(state=tk.DISABLED if busy else tk.NORMAL)
         if busy:
             self.start_button.configure(state=tk.DISABLED)
+            self.schedule_button.configure(state=tk.DISABLED)
+            self.preview_button.configure(state=tk.DISABLED)
             for control in (self.quality_combo, self.subtitle_combo, self.subtitle_format_combo, self.auto_subtitle_check, self.embed_subtitle_check):
                 control.configure(state=tk.DISABLED)
         if not busy:
@@ -990,13 +1041,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
     def _clear_history_placeholder(self, _event=None) -> None:
         if self.history_search.get() == "搜索任务或来源":
             self.history_search.delete(0, tk.END)
-            self.history_search.configure(foreground="#17191C")
+            self.history_search.configure(foreground=self.theme.color("#17191C"))
 
     def _restore_history_placeholder(self, _event=None) -> None:
         if not self.history_search.get().strip():
             self.history_search.delete(0, tk.END)
             self.history_search.insert(0, "搜索任务或来源")
-            self.history_search.configure(foreground="#98A2B3")
+            self.history_search.configure(foreground=self.theme.color("#98A2B3"))
 
     def _choose_output_dir(self) -> None:
         selected = filedialog.askdirectory(initialdir=self.output_dir_var.get() or str(Path.home()))
@@ -1097,7 +1148,18 @@ class UniversalVideoDownloaderApp(tk.Tk):
         except Exception as exc:
             self.event_buffer.put("analysis_error", {"error": exc})
 
-    def _start_download(self, *, retry_unfinished: bool = False, retry_id: str = "") -> None:
+    def _schedule_download(self) -> None:
+        if self.is_downloading or self.is_analyzing or self.start_button.instate(["disabled"]):
+            return
+        source, selected = self.candidates, self.candidate_tree.selection()
+        minutes = simpledialog.askinteger(
+            "定时下载", "多少分钟后开始？等待期间请保持客户端运行。", parent=self,
+            initialvalue=30, minvalue=1, maxvalue=1440,
+        )
+        if minutes and self.candidates is source and self.candidate_tree.selection() == selected:
+            self._start_download(delay_seconds=minutes * 60)
+
+    def _start_download(self, *, retry_unfinished: bool = False, retry_id: str = "", delay_seconds: int = 0) -> None:
         """Deduplicate selected media, resolve existing-output policy, and start the serial queue. @codex-comment"""
 
         if self.is_analyzing or self.is_downloading:
@@ -1135,6 +1197,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.file_name_var.get(),
             avoid_existing=False,
         )
+        settings = self.__dict__.get("settings", DesktopPreferences())
+        if not retry_unfinished and not retry_id and (settings.order != "source" or settings.archive != "none"):
+            try:
+                queue = plan_queue(queue, order=settings.order, archive=settings.archive)
+            except (ValueError, OSError, RuntimeError):
+                self._show_notice("warning", "无法安排保存位置", "请检查保存目录或关闭自动归档后重试。")
+                return
         queue, skipped_existing_count = _filter_duplicate_queue(queue, self.history_records)
 
         if not queue:
@@ -1177,6 +1246,43 @@ class UniversalVideoDownloaderApp(tk.Tk):
             ),
             daemon=True,
         )
+        if delay_seconds > 0:
+            self._scheduled_at = time.monotonic() + delay_seconds
+            self.pause_button.grid_remove()
+            self.start_now_button.grid()
+            self.stop_button.configure(text="取消定时")
+            self._set_progress_value(0, animate=False)
+            self._tick_schedule(self._queue_token)
+        else:
+            self.download_thread.start()
+
+    def _tick_schedule(self, token) -> None:
+        if token is not self._queue_token or not self._scheduled_at:
+            return
+        remaining = self._scheduled_at - time.monotonic()
+        if remaining <= 0:
+            self._start_now()
+            return
+        self.status_var.set(f"等待开始 · 共 {self.queue_total} 项")
+        self.progress_detail_var.set(f"{_format_eta(remaining)}后开始")
+        self._scheduled_timer = self.after(min(1000, max(1, int(1000 * remaining))), self._tick_schedule, token)
+
+    def _clear_schedule(self) -> None:
+        if self._scheduled_timer is not None:
+            self.after_cancel(self._scheduled_timer)
+            self._scheduled_timer = None
+        self._scheduled_at = 0.0
+        self.start_now_button.grid_remove()
+        self.pause_button.grid()
+        self.stop_button.configure(text="停止…" if self.queue_total > 1 else "停止")
+
+    def _start_now(self) -> None:
+        if not self._scheduled_at or self.queue_stop_event.is_set():
+            return
+        self._clear_schedule()
+        self._set_progress_busy(True)
+        self.status_var.set("正在准备下载")
+        self.progress_detail_var.set(f"共 {self.queue_total} 项")
         self.download_thread.start()
 
     def _begin_queue(self, total: int, *, recovery: list[DownloadRecord] | None = None) -> None:
@@ -1190,6 +1296,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.current_record_id = ""
         self.current_job = None
         self.queue_total = total
+        self._queue_rate = self.settings.bandwidth_kib * 1024
+        self._check_archive = self.settings.archive != "none"
         self._queue_token = object()
         self._queue_index = 0
         self._ready_job = self._defer_request = None
@@ -1314,16 +1422,26 @@ class UniversalVideoDownloaderApp(tk.Tk):
             referer_override=referer_override, share_source_url=share_source_url or pikpak_source_url,
             share_access_code=share_access_code or pikpak_access_code,
             overwrite_existing=overwrite_existing,
+            bandwidth_limit=self.__dict__.get("_queue_rate", 0),
         )
         self._scheduler().run(
             [WorkItem(candidate, path) for candidate, path in queue],
-            lambda item: self._run_download_attempt(factory, item.candidate, item.output),
+            lambda item: self._transfer_item(factory, item),
         )
+
+    def _transfer_item(self, factory: _QueueJobFactory, item: WorkItem) -> tuple[str, dict]:
+        if item.candidate.source_type != "baidupan" and not factory.overwrite_existing:
+            if self.__dict__.get("_check_archive"):
+                recheck_destination(item.output)
+            if item.output.exists():
+                return "skipped", {}
+        result = self._run_download_attempt(factory, item.candidate, item.output)
+        return checked_result(item.candidate, item.output, result)
 
     def _scheduler(self) -> SerialQueue:
         return SerialQueue(
             self.queue_stop_event, self.event_buffer.put,
-            BATCH_ITEM_MAX_ATTEMPTS, BATCH_ITEM_RETRY_BACKOFF_SECONDS,
+            BATCH_ITEM_MAX_ATTEMPTS, BATCH_ITEM_RETRY_BACKOFF_SECONDS, discover=discover_candidates,
         )
 
     def _start_history_queue(self, records: list[DownloadRecord]) -> None:
@@ -1360,21 +1478,26 @@ class UniversalVideoDownloaderApp(tk.Tk):
         assert record is not None
         candidate = item.candidate
         if record.status == "subtitle_pending":
+            result = ("completed", {"output": str(item.output)})
+            before = checked_result(candidate, item.output, result, expected_size=record.bytes_done)
+            if before[0] == "failed":
+                return before
             available = {track.language: track for track in candidate.subtitles if track.url}
             tracks = tuple(available.get(lang, SubtitleTrack(lang)) for lang in record.pending_subtitles)
             missing = save_hls_subtitles(
                 item.output, tracks, make_headers(candidate.referer or candidate.source_url),
                 self.queue_stop_event, self._core_callback,
+                limiter=subtitle_limiter(self._queue_rate, self.queue_stop_event),
             )
             if missing:
-                return "subtitle_pending", {"output": str(item.output), "pending_subtitles": missing}
-            return "completed", {"output": str(item.output)}
+                result = "subtitle_pending", {"output": str(item.output), "pending_subtitles": missing}
+            return checked_result(candidate, item.output, result, expected_size=record.bytes_done)
 
         factory = _QueueJobFactory(
             record.concurrency, record.keep_cache, record.preferences or DownloadPreferences(),
-            "", record.source_url, item.access_code, False,
+            "", record.source_url, item.access_code, False, self.__dict__.get("_queue_rate", 0),
         )
-        state, detail = self._run_download_attempt(factory, candidate, item.output)
+        state, detail = self._transfer_item(factory, item)
         if state == "failed" and item.access_code and classify_error(detail["error"]).code in INVALID_SHARE_CODE_ERRORS:
             self.share_code_store.forget(record.source_url, only_if=item.access_code)
         return state, detail
@@ -1452,7 +1575,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         job.stop()
 
     def _stop_target(self):
-        return self._queue_token, self._queue_index, self.current_record_id, id(self.current_job), self._defer_request
+        return (self._queue_token, self._queue_index, self.current_record_id, id(self.current_job),
+                self._defer_request, self._scheduled_at)
 
     def _confirm_stop(self, target) -> None:
         def active():
@@ -1465,6 +1589,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._stop_download()
 
     def _request_stop(self) -> None:
+        if self._scheduled_at and self.queue_total > 1:
+            self._confirm_stop(self._stop_target())
+            return
         if self.queue_total <= 1:
             self._stop_download()
             return
@@ -1482,6 +1609,13 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _stop_download(self) -> None:
         self.queue_stop_event.set()
+        if self._scheduled_at:
+            self._clear_schedule()
+            self.download_thread = None
+            self.event_buffer.put("queue_finished", {"stopped": True, "total": self.queue_total})
+            if self.__dict__.get("_history_changes") is None:
+                self._drain_events()
+            return
         self._set_progress_value(self.current_progress_value, animate=False)
         self.pause_button.configure(state=tk.DISABLED)
         self.stop_button.configure(state=tk.DISABLED)
@@ -1546,15 +1680,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._filter_after_id = None
         if self.is_analyzing or self.is_downloading:
             return
-        words = self.candidate_query_var.get().casefold().split()
-        indices = []
-        for i, candidate in enumerate(self.candidates):
-            searchable = " ".join((
-                candidate.title, candidate.resolution, candidate.container,
-                _candidate_format_label(candidate), _candidate_origin_label(candidate),
-            )).casefold()
-            if all(word in searchable for word in words):
-                indices.append(i)
+        indices = filter_candidates(self.candidates, self.candidate_query_var.get())
         order = self.candidate_sort_var.get()
         if order != "原始顺序":
             indices.sort(key=lambda i: _natural_title_key(self.candidates[i].title), reverse=order == "标题降序")
@@ -1641,6 +1767,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
         if self.analyzed_url and not self.start_button.instate(["disabled"]):
             add(self.start_button.cget("text"), self._start_download)
+        if len(selection) == 1:
+            add("预览媒体", self._preview_candidate)
         if not self.file_name_entry.instate(["disabled"]):
             add("编辑保存文件名", self._edit_candidate_name)
         add("复制标题", lambda: self._copy_text("\n".join(tree.set(key, "title") for key in selection)))
@@ -1649,6 +1777,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
             add("全选当前结果", self._select_all_candidates)
         add("取消选择", self._deselect_candidates)
         menu.tk_popup(x, y)
+
+    def _preview_candidate(self):
+        if self.is_analyzing or self.is_downloading:
+            return
+        self._apply_candidate_filter()
+        candidates = self._selected_candidates()
+        if len(candidates) == 1:
+            show_preview(self, candidates[0])
 
     def _edit_candidate_name(self):
         entry = self.file_name_entry
@@ -1678,6 +1814,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         candidates = self._selected_candidates()
         self.deselect_button.configure(state=tk.NORMAL if candidates else tk.DISABLED)
         self.start_button.configure(state=tk.NORMAL if candidates and self.analyzed_url == self.url_var.get().strip() else tk.DISABLED)
+        self.schedule_button.configure(state=self.start_button.cget("state"))
+        self.preview_button.configure(state=tk.NORMAL if len(candidates) == 1 else tk.DISABLED)
         if not candidates:
             self.start_button.configure(text="开始下载", state=tk.DISABLED)
             self.file_name_var.set("未选择媒体")
@@ -1699,7 +1837,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             else:
                 self.file_name_var.set(file_stem + _default_suffix_for_candidate(candidate))
         if len(candidates) > 1:
-            self.selection_var.set(f"已选择 {len(candidates)} / {len(self.candidates)} 项 · 按列表顺序依次下载")
+            order = {"title": "按标题升序", "shortest": "短视频优先"}.get(self.settings.order, "按列表顺序依次下载")
+            self.selection_var.set(f"已选择 {len(candidates)} / {len(self.candidates)} 项 · {order}")
             self.start_button.configure(text=f"下载选中项 ({len(candidates)})")
         else:
             self.selection_var.set(_candidate_summary(candidate))
@@ -2010,7 +2149,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if event in {"queue_resolving", "queue_item_started", "queue_item_retry", "subtitles_started"}:
             self._ready_job = self._defer_request = None
 
-        if event == "analysis_done":
+        if event == "media_inspected":
+            self.inspector.finish(payload)
+        elif event == "analysis_done":
             self._on_analysis_done(payload["candidates"])
         elif event == "analysis_error":
             if self._discard_stale_analysis():
@@ -2128,6 +2269,9 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 self.status_var.set("视频已保存，正在下载字幕")
             else:
                 self._log("视频已保存，待补字幕：" + "、".join(payload["pending_subtitles"]), "warning")
+        elif event == "queue_item_skipped":
+            self._history_update(status="skipped", force=True)
+            self._log("保存位置已存在同名文件，已跳过。")
         elif event == "queue_item_completed":
             self.queue_completed += 1
             self._set_progress_value(100, animate=False)
@@ -2168,6 +2312,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self._history_update(status="stopped", force=True)
             self._log("当前条目已停止，剩余队列不再启动。")
         elif event == "queue_finished":
+            if self.settings.notify and not payload.get("stopped"):
+                self.bell()
             if not self._recovering:
                 self.access_code_var.set("")
             self._recovering = False
@@ -2405,7 +2551,30 @@ class UniversalVideoDownloaderApp(tk.Tk):
         if remaining >= 0.1:
             self._motion_after_id = self.after(16, self._animate_progress)
 
+    def _preferences(self):
+        show_preferences(self, self.settings, self._apply_preferences,
+                         busy=self.is_downloading or self.is_analyzing)
+
+    def _apply_preferences(self, settings: DesktopPreferences) -> None:
+        save_preferences(self.preferences_path, settings)
+        self.settings = settings
+        self.reduce_motion_var.set(settings.reduce_motion)
+        self._settle_motion()
+        if len(self._selection_ids) > 1:
+            self._sync_selection()
+        if self.theme.dark != settings.dark:
+            self.theme.set_dark(settings.dark)
+            self._update_navigation()
+            self.history_tree.invalidate()
+
     def _on_motion_preference_changed(self) -> None:
+        try:
+            self._apply_preferences(replace(self.settings, reduce_motion=self.reduce_motion_var.get()))
+        except OSError:
+            self.reduce_motion_var.set(self.settings.reduce_motion)
+            self.advanced_error_var.set("无法保存偏好设置，请检查写入权限。")
+
+    def _settle_motion(self) -> None:
         self.main_notebook.settle()
         if self._progress_busy:
             self._set_progress_busy(True)
@@ -2477,7 +2646,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.segment_canvas.delete("all")
         self.segment_items = {}
         if self.segment_block_count <= 0:
-            self.segment_canvas.create_text(2, 20, text="等待下载任务", anchor=tk.W, fill="#77808E", font=("Microsoft YaHei UI", 9))
+            self.segment_canvas.create_text(2, 20, text="等待下载任务", anchor=tk.W, fill=self.theme.color("#77808E"),
+                                            font=("Microsoft YaHei UI", 9))
             return
 
         width = max(320, self.segment_canvas.winfo_width())
@@ -2492,7 +2662,8 @@ class UniversalVideoDownloaderApp(tk.Tk):
             row, column = divmod(block, per_row)
             x = column * (block_width + gap)
             y = row * (block_height + 8)
-            rect = self.segment_canvas.create_rectangle(x, y, x + block_width, y + block_height, fill="#DDE2EA", outline="")
+            rect = self.segment_canvas.create_rectangle(x, y, x + block_width, y + block_height,
+                                                        fill=self.theme.color("#DDE2EA"), outline="")
             self.segment_items[block] = rect
 
     def _update_segment(self, index: int, status: str) -> None:
@@ -2508,7 +2679,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         for block in self._dirty_segment_blocks:
             item = self.segment_items.get(block)
             if item:
-                self.segment_canvas.itemconfigure(item, fill=_status_color(self._block_status(block)))
+                self.segment_canvas.itemconfigure(item, fill=self.theme.color(_status_color(self._block_status(block))))
         self._dirty_segment_blocks.clear()
 
     def _block_status(self, block: int) -> str:
@@ -2575,7 +2746,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         current = next((item for item in self.history_records if item.record_id == self.current_record_id), None)
         if current is None:
             return
-        if current.status == "subtitle_pending" and status != "completed":
+        if current.status == "subtitle_pending" and status != "completed" and not (error and error.code == "media_integrity"):
             status = "subtitle_pending"
             pending_subtitles = pending_subtitles or current.pending_subtitles
         completed_bytes = None
@@ -2604,7 +2775,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
     def _refresh_history(self) -> None:
         """Project one shared set of records into the sidebar counts and the current viewport. @codex-comment"""
-        query = self.history_search.get().strip()
+        query = self.history_query.get().strip()
         if query == "搜索任务或来源":
             query = ""
         scope = self.history_filter_var.get()
@@ -2629,13 +2800,17 @@ class UniversalVideoDownloaderApp(tk.Tk):
                 self.batch_button.grid()
             else:
                 self.batch_button.grid_remove()
-        self.history_title.configure(text=title)
+        if self.history_title.cget("text") != title:
+            self.history_title.configure(text=title)
         for key, _, _icon in FILTERS:
             count = {
                 "全部状态": total, "进行中": sum(counts[s] for s in ACTIVE),
                 "未完成": total - counts["completed"] - counts["skipped"],
             }.get(key, counts[_history_filter_status(key)])
-            self.nav[key][1].configure(text=str(count) if count else "")
+            badge = self.nav[key][1]
+            label = str(count) if count else ""
+            if badge.cget("text") != label:
+                badge.configure(text=label)
         self._update_navigation()
         if self._batch_view:
             completed = sum(r.status == "completed" for r in source)
@@ -2688,7 +2863,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             state=tk.NORMAL if idle and count else tk.DISABLED,
             text="继续所选" if multi else action,
         )
-        filtered = self.history_filter_var.get() != "全部状态" or self.history_search.get().strip() not in {"", "搜索任务或来源"}
+        filtered = self.history_filter_var.get() != "全部状态" or self.history_query.get().strip() not in {"", "搜索任务或来源"}
         retry_label = "继续本批未完成" if self._batch_view else "继续全部未完成"
         self.history_all_button.configure(
             state=tk.NORMAL if idle and visible else tk.DISABLED,
@@ -2700,11 +2875,14 @@ class UniversalVideoDownloaderApp(tk.Tk):
         for button, show in (
             (self.history_all_button, visible and idle), (self.history_clear_button, removable),
             (self.history_open_button, not multi), (self.history_retry_button, count and idle),
+            (self.details_button, record and not multi),
         ):
             if show:
                 button.grid()
             else:
                 button.grid_remove()
+        if self.inspector.active:
+            self._show_details()
         if multi:
             self.history_detail_var.set(f"已选 {len(selected)} 项 · 可继续 {count} 项")
             self.location_entry.grid_remove()
@@ -2719,6 +2897,26 @@ class UniversalVideoDownloaderApp(tk.Tk):
         else:
             self.selection_bar.grid_remove()
         self.history_tree.invalidate()
+
+    def _toggle_details(self, _event=None):
+        if self.inspector.active:
+            self.inspector.close()
+        else:
+            self._show_details()
+        return "break"
+
+    def _show_details(self):
+        record = self._selected_history()
+        if not record or len(self.history_tree.selection()) != 1:
+            self.inspector.close()
+            return
+        self.inspector.display(record, _history_record_label(record), _history_type_label(record.source_type),
+                               _format_size(record.bytes_done), _has_media_output(record))
+
+    def _preview_local(self):
+        row = self._selected_history()
+        if row and len(self.history_tree.selection()) == 1 and _has_media_output(row):
+            show_local_preview(self, Path(row.output_path))
 
     def _retry_visible_history(self) -> None:
         self._start_history_queue([r for r in self.history_records if r.record_id in self._history_rows])
@@ -2865,7 +3063,10 @@ class UniversalVideoDownloaderApp(tk.Tk):
 
             menu.add_command(label=label, command=invoke, state=tk.NORMAL if enabled else tk.DISABLED)
 
+        if single:
+            add("任务详情", self._show_details)
         if single and _has_media_output(single):
+            add("预览媒体", self._preview_local)
             add("打开文件", self._open_history_media)
         if single and self.is_downloading and single.record_id == self.current_record_id:
             job_id, paused = id(self.current_job), self._progress_paused
@@ -2968,7 +3169,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
             "error": ("#FDEBEC", "#B4232A", "#85434A"),
             "info": ("#E9F2FF", "#1559A6", "#3E628D"),
         }
-        background, title_color, text_color = palette.get(kind, palette["info"])
+        background, title_color, text_color = map(self.theme.color, palette.get(kind, palette["info"]))
         self.notice_frame.configure(bg=background)
         self.notice_title.configure(text=title, bg=background, fg=title_color)
         self.notice_text.configure(text=text, bg=background, fg=text_color)
@@ -2995,8 +3196,12 @@ class UniversalVideoDownloaderApp(tk.Tk):
             self.log_text.configure(state=tk.DISABLED)
 
     def _on_close(self) -> None:
-        if self.is_downloading and not messagebox.askyesno("退出下载器", "当前任务仍在下载。退出后可依靠缓存继续，确定退出吗？"):
+        prompt = ("退出后不会自动开始定时任务，可从任务记录继续。确定退出吗？" if self._scheduled_at
+                  else "当前任务仍在下载。退出后可依靠缓存继续，确定退出吗？")
+        if self.is_downloading and not messagebox.askyesno("退出下载器", prompt):
             return
+        if self._scheduled_at:
+            self._stop_download()
         self.queue_stop_event.set()
         job = self.current_job
         if job:
@@ -3010,7 +3215,7 @@ class UniversalVideoDownloaderApp(tk.Tk):
         self.main_notebook.settle()
         self._cancel_progress_motion()
         self.progress.stop()
-        for timer in (self._filter_after_id, self._events_timer, self._inbox_timer):
+        for timer in (self._filter_after_id, self._events_timer, self._inbox_timer, self._scheduled_timer):
             if timer is not None:
                 self.after_cancel(timer)
         super().destroy()
@@ -3115,19 +3320,6 @@ def _format_eta(seconds: float) -> str:
     if minutes:
         return f"{minutes} 分 {secs} 秒"
     return f"{secs} 秒"
-
-
-def _default_suffix_for_candidate(candidate: VideoCandidate) -> str:
-    if candidate.source_type == "baidupan":
-        return ""
-    if candidate.source_type in {"youtube", "ytdlp"}:
-        return ".mp4"
-    if candidate.source_type in {"direct", "pikpak"}:
-        if candidate.container:
-            return "." + candidate.container.lstrip(".").lower()
-        suffix = Path(candidate.url.split("?", 1)[0]).suffix.lower()
-        return suffix if suffix else ".mp4"
-    return ".ts"
 
 
 def _candidate_kind_label(candidate: VideoCandidate) -> str:
@@ -3287,107 +3479,6 @@ def _history_output_settings(record: DownloadRecord) -> tuple[Path, str]:
     return output.parent, output.name
 
 
-def _deduplicate_candidates(candidates: list[VideoCandidate]) -> tuple[list[VideoCandidate], int]:
-    """Keep the first occurrence of each stable media identity. @codex-comment"""
-
-    unique: list[VideoCandidate] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        media_key = _candidate_media_key(candidate)
-        if media_key in seen:
-            continue
-        seen.add(media_key)
-        unique.append(candidate)
-    return unique, len(candidates) - len(unique)
-
-
-def _completed_media_keys(records: list[DownloadRecord]) -> set[str]:
-    keys = set()
-    for record in records:
-        if record.status not in {"completed", "subtitle_pending"} or not record.media_key or not record.output_path:
-            continue
-        try:
-            path = Path(record.output_path).expanduser()
-            if record.source_type == "baidupan":
-                if path.is_dir():
-                    keys.add(record.media_key)
-            elif path.is_file() and path.stat().st_size >= max(1, record.bytes_done):
-                keys.add(record.media_key)
-        except (OSError, RuntimeError):
-            continue
-    return keys
-
-
-def _duplicate_queue_indices(
-    queue: list[tuple[VideoCandidate, Path]],
-    history_records: list[DownloadRecord],
-) -> set[int]:
-    """Find queue items backed by an existing target or an available completed-history output. @codex-comment"""
-
-    completed_media = _completed_media_keys(history_records)
-    duplicates: set[int] = set()
-    for index, (candidate, output_path) in enumerate(queue):
-        target_exists = candidate.source_type != "baidupan" and output_path.exists()
-        if target_exists or _candidate_media_key(candidate) in completed_media:
-            duplicates.add(index)
-    return duplicates
-
-
-def _filter_duplicate_queue(
-    queue: list[tuple[VideoCandidate, Path]],
-    history_records: list[DownloadRecord],
-) -> tuple[list[tuple[VideoCandidate, Path]], int]:
-    """Remove existing or already completed media while preserving queue order. @codex-comment"""
-
-    duplicate_indices = _duplicate_queue_indices(queue, history_records)
-    return (
-        [item for index, item in enumerate(queue) if index not in duplicate_indices],
-        len(duplicate_indices),
-    )
-
-
-def _available_output_path(path: Path) -> Path:
-    if not path.exists():
-        return path
-    for index in range(1, 1000):
-        candidate = path.with_name(f"{path.stem} ({index}){path.suffix}")
-        if not candidate.exists():
-            return candidate
-    return path.with_name(f"{path.stem}-{int(time.time())}{path.suffix}")
-
-
-def _plan_output_paths(
-    candidates: list[VideoCandidate],
-    output_dir: Path,
-    requested_file_name: str,
-    avoid_existing: bool = True,
-) -> list[tuple[VideoCandidate, Path]]:
-    """Reserve unique file paths while mapping provider-managed directory jobs to their root. @codex-comment"""
-
-    reserved: set[Path] = set()
-    result: list[tuple[VideoCandidate, Path]] = []
-    for candidate in candidates:
-        if candidate.source_type == "baidupan":
-            result.append((candidate, output_dir))
-            continue
-        if len(candidates) == 1:
-            file_name = sanitize_file_name(requested_file_name, "video")
-        else:
-            file_name = sanitize_file_name(candidate.title.split(" / ", 1)[0], "video")
-        if not Path(file_name).suffix:
-            file_name += _default_suffix_for_candidate(candidate)
-        path = output_dir / file_name
-        if (avoid_existing and path.exists()) or path in reserved:
-            for index in range(1, 1000):
-                alternative = path.with_name(f"{path.stem} ({index}){path.suffix}")
-                if (not avoid_existing or not alternative.exists()) and alternative not in reserved:
-                    path = alternative
-                    break
-        reserved.add(path)
-        result.append((candidate, path))
-    return result
-
-
 def _resource_path(relative_path: str) -> Path:
     base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return base_path / relative_path
@@ -3421,6 +3512,8 @@ def _open_browser_extensions_page() -> bool:
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--smoke-test"]:
+        if not desktop_preferences._current_version():
+            raise SystemExit("Desktop version metadata missing or invalid")
         with tempfile.TemporaryDirectory(prefix="downloader-smoke-") as directory:
             app = UniversalVideoDownloaderApp(data_dir=Path(directory))
             app.withdraw()

@@ -2,28 +2,38 @@
 
 把获准保存的课程或研究视频链接粘贴到桌面端，选择播放列表里的几节课、画质和可用字幕，即可按顺序下载。支持 HLS（m3u8）、视频直链和 yt-dlp 可解析的网页。
 
-**[Windows x64 安装包][setup]** · **[Linux amd64 DEB][deb]** · [Windows 便携 ZIP][zip] · [SHA-256][checksum] · [v1.4.2 说明][release]
+**[Windows x64 安装包][setup]** · **[Linux amd64 DEB][deb]** · [Windows 便携 ZIP][zip] · [SHA-256][checksum] · [v2.0.0 说明][release]
+
+[v2.0.0 升级说明](RELEASE_NOTES.md)：旧版通用直链与 HLS 任务的地址可能已丢失版本信息。无法自动核验时，请重新解析、确认媒体并另存下载。原记录和缓存会保留。
 
 升级前请关闭旧版。首次启动会将原任务记录导入本地 SQLite，保留原 JSON 和备份。新旧版本不再同步任务记录，请勿同时下载同一文件。
 
 **首次使用**
 
-1. 下载所需的安装包，按[安装说明](RELEASE_NOTES.md)核对 SHA-256。Windows 10/11 x64 可运行安装器或解压便携 ZIP；Ubuntu 22.04+ / Debian 12+ amd64 桌面环境用 `sudo apt install ./UniversalVideoDownloader-v1.4.2-linux-amd64.deb` 安装。
+1. 下载所需的安装包，按[安装说明][release]核对 SHA-256。Windows 10/11 x64 可运行安装器或解压便携 ZIP；Ubuntu 22.04+ / Debian 12+ amd64 桌面环境用 `sudo apt install ./UniversalVideoDownloader-v2.0.0-linux-amd64.deb` 安装。
 2. 先点击“新建下载”。粘贴链接并点击“解析媒体”，选中需要的视频，确认保存目录、画质和字幕。
 3. 点击“开始下载”或“下载选中项”。需要合并独立的音视频流或嵌入字幕时，请先安装 FFmpeg 并将其加入 `PATH`。
 
 **English quick start.** Download and verify the Windows x64 ZIP, extract the entire folder, and run `UniversalVideoDownloader.exe`. Paste an authorized video or playlist URL, choose **解析媒体** (Analyze), select the items you need, then choose **下载选中项** (Download selected). The optional Chrome/Edge companion can send media from the current tab after you click its detection button.
 
-v1.4.2 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
+v2.0.0 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用范围见[非商业许可证](LICENSE)，版本差异见[更新记录](CHANGELOG.md)。
 
-[setup]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.2/UniversalVideoDownloader-v1.4.2-windows-x64-setup.exe
-[deb]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.2/UniversalVideoDownloader-v1.4.2-linux-amd64.deb
-[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.2/UniversalVideoDownloader-v1.4.2-windows-x64.zip
-[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v1.4.2/SHA256SUMS-v1.4.2.txt
-[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v1.4.2
+[setup]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v2.0.0/UniversalVideoDownloader-v2.0.0-windows-x64-setup.exe
+[deb]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v2.0.0/UniversalVideoDownloader-v2.0.0-linux-amd64.deb
+[zip]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v2.0.0/UniversalVideoDownloader-v2.0.0-windows-x64.zip
+[checksum]: https://github.com/vemodalen-x/universal-video-downloader/releases/download/v2.0.0/SHA256SUMS-v2.0.0.txt
+[release]: https://github.com/vemodalen-x/universal-video-downloader/releases/tag/v2.0.0
 [latest]: https://github.com/vemodalen-x/universal-video-downloader/releases/latest
 
 浏览器伴侣、随安装包提供的百度网盘连接器和加密提取码记忆目前仅支持 Windows。Linux 和 macOS 的 PikPak 分享可手动输入提取码。核心功能为媒体解析、下载、断点续传和本地历史任务恢复。
+
+## v2.0 使用指南
+
+1. 解析后在媒体列表输入 `1080p subtitle:zh`、`format:mp4` 或 `host:example.org` 组合筛选。单选后点“预览”查看参数和字幕。只有主动请求静帧时才会读取媒体。远程预览仅支持匿名的公开 IPv4 直链，不跟随跳转或携带登录信息；签名链接和播放列表只展示信息。静帧最多读取开头 8 MiB，索引在尾部的文件可能无法预览。
+2. 左下角“偏好设置”可选择按标题或时长排序、按来源或日期建子目录，设置限速（KiB/s，0 表示不限制）。队列仍逐个执行；直链和 HLS 共享单个任务的传输预算，yt-dlp 使用自身限速，外部连接器不受此设置控制。历史续传保留原路径。
+3. 在下载按钮旁点时钟，选择延迟 1 至 1440 分钟。等待期间可以立即开始或取消，需保持客户端运行。退出后不会自动启动，可以从未完成任务继续。
+4. 选中任务打开“详情”，或按 Ctrl+I（macOS 用 Command+I）。已完成的单文件可检查大小、明显错误响应和媒体轨道。缺少 ffprobe 时只做基础校验；检查不会修改文件，也不能保证整段可播。FFmpeg 用于静帧和合并。
+5. 直链或 HLS 临时地址失效时，仅对能确认原页面和唯一媒体身份的条目尝试刷新。不自动解决登录或验证问题。仍失败时请在原网站确认权限后重新解析。
 
 ## 源码功能
 
@@ -43,8 +53,9 @@ v1.4.2 支持 Windows 和 Linux 安装包，未发布 macOS 安装包。使用�
 - 解析并展示可用格式的分辨率、帧率、HDR、音视频编码、码率、大小和协议。
 - 可选择人工字幕或自动字幕，输出 SRT、VTT、ASS，并在 FFmpeg 可用时嵌入视频。
 - 自动解析 HLS master playlist，并默认选择分辨率/码率较高的清晰度，支持 `EXT-X-BYTERANGE` 复用资源分片和初始化段。
-- HLS 分片并发下载，支持暂停、继续、停止和失败后续传；临时签名变化后仍按稳定媒体标识复用原分片缓存。
+- HLS 分片并发下载，支持暂停、继续、停止和失败后续传。仅签名变化且分片身份与布局一致时可复用缓存。旧版通用 HLS 缓存可能缺少必要的分片标识，此时会保留缓存并停止合并；请核对来源后换文件名重新下载。
 - 普通 HTTP 视频使用内部恢复缓存和固定大小的显式 Range 请求实现断点续传；连接中断后会在有限次数内从最新字节位置自动重试，并兼容拒绝开放字节范围的媒体服务器。
+- 升级保护：直链缓存的元数据只包含资源指纹、大小和强 ETag 的摘要。旧版通用直链和 HLS 地址可能已丢失资源版本参数，不能仅凭旧指纹或标题自动继续。请重新解析并核对原链接，必要时换文件名下载。原记录、缓存和成品不会被自动删除；有独立站点标识的恢复路径仍会验证后复用。
 - 续传时校验服务器 `Content-Range` 起止位置并使用未压缩字节流；响应不匹配时保留内部缓存，目标目录只生成校验完成的正式视频。
 - 拒绝把空响应、错误网页或播放列表文本保存成视频；服务器提供强 ETag 时，续传会校验文件版本，并在重启后继续使用哈希校验信息。
 - PikPak 临时媒体地址失效时，会按稳定文件标识刷新地址并继续已有断点。提取码不写入日志；Windows 支持在独立加密存储中记住。
@@ -92,7 +103,7 @@ python m3u8_desktop_app.py
 
 ## 使用流程
 
-默认打开下载中心，左侧显示不同状态的任务数量。右侧可按文件名、来源或保存位置搜索，筛选按钮提供更细的状态分类。按 `Ctrl+N` 新建，`Ctrl+F` 搜索（macOS 使用 `Command`）。下载期间可以切换页面，底栏保留当前文件、进度及可用控制，点击定位图标返回当前任务。开启“下载设置 → 减少动效”可关闭页面过渡与进度插值。
+默认打开下载中心，左侧显示不同状态的任务数量。右侧可按文件名、来源或保存位置搜索，筛选按钮提供更细的状态分类。按 `Ctrl+N` 新建，`Ctrl+F` 搜索（macOS 使用 `Command`）。下载期间可以切换页面，底栏保留当前文件、进度及可用控制，点击定位图标返回当前任务。开启“偏好设置 → 减少动效”可关闭页面过渡与进度插值。
 
 - 单击任务正文查看保存路径和失败原因。双击正文或单选后按 `Enter` 打开已下载的本地媒体（包括待补字幕的视频），其他任务打开保存目录，不会自动重试。
 - 单击行尾图标执行对应操作，按下后移出图标可取消。按住 `Ctrl`（macOS 为 `Command`）或 `Shift` 点击只改变选择。单击列表空白处取消选择。
@@ -145,6 +156,8 @@ HLS 下载期间可用“合并部分”导出已完整下载的分片，生成�
 
 ## 本地数据与隐私
 
+偏好设置仅将外观、动效、提示音、限速、排序和归档选项写入任务数据库旁的 `desktop_preferences.json`。点击“检查更新”才会查询本仓库的 GitHub 最新正式版本；不上传任务记录，不自动安装。仅从官方发布页获取更新。
+
 任务记录保存在本机的 `history.sqlite3`，默认位置：
 
 - Windows：`%LOCALAPPDATA%\UniversalVideoDownloader\history.sqlite3`
@@ -196,8 +209,8 @@ Windows 构建固定依赖版本和 SHA-256，并校验 BaiduPCS-Go v4.0.2 下�
 
 ```text
 dist\UniversalVideoDownloader\UniversalVideoDownloader.exe
-dist\UniversalVideoDownloader-v1.4.2-windows-x64.zip
-dist\SHA256SUMS-v1.4.2.txt
+dist\UniversalVideoDownloader-v2.0.0-windows-x64.zip
+dist\SHA256SUMS-v2.0.0.txt
 ```
 
 当前版本会把图标和 `yt-dlp` 一起打入 exe。若需要更稳定的 YouTube 音视频合并，请确保系统 PATH 中可访问 `ffmpeg`。
@@ -211,8 +224,8 @@ dist\SHA256SUMS-v1.4.2.txt
 下载 Release 后可在 PowerShell 中验证：
 
 ```powershell
-Get-FileHash .\UniversalVideoDownloader-v1.4.2-windows-x64.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS-v1.4.2.txt
+Get-FileHash .\UniversalVideoDownloader-v2.0.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS-v2.0.0.txt
 ```
 
 当前便携 EXE 未使用商业代码签名证书，Windows SmartScreen 可能显示“未知发布者”。请只从本仓库 Release 页面下载并核对 SHA-256；不要从第三方转载站获取可执行文件。

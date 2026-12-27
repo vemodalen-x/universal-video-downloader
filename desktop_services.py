@@ -1,0 +1,159 @@
+"""Planning, preflight and terminal checks shared by new and recovered transfers."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from download_queue import _candidate_media_key
+from m3u8_core import DownloadRecord, HlsError, VideoCandidate, sanitize_file_name
+from media_integrity import inspect_media
+
+
+def checked_result(candidate: VideoCandidate, output: Path, result: tuple[str, dict], *,
+                   expected_size: int = 0) -> tuple[str, dict]:
+    """Validate a backend's final file before counting it. Never remove a suspect output."""
+    state, detail = result
+    if state not in {"completed", "subtitle_pending"} or candidate.source_type == "baidupan":
+        return result
+    actual = Path(detail.get("output") or output)
+    report = inspect_media(actual, expected_size=expected_size)
+    if not report.ok:
+        return "failed", {"error": HlsError("媒体文件校验失败：" + report.message)}
+    return result
+
+
+def task_guidance(record: DownloadRecord) -> str:
+    """Use the saved error category, without rendering raw provider messages or addresses."""
+    code = record.error_code
+    if record.status == "subtitle_pending":
+        return "视频已保存。继续时只补下载缺失的字幕。"
+    if record.status == "completed":
+        return "可检查文件大小、容器和媒体轨道。"
+    if code in {"access_denied", "no_match", "missing_source", "expired_url", "source_expired"}:
+        return "重新打开原页面确认可播放，再更新链接。原有缓存会保留。"
+    if code in {"disk_full", "no_space", "permission_denied", "missing_path", "output_unwritable"}:
+        return "检查可用空间、磁盘连接和目录写入权限。"
+    if code in {"conflict", "output_conflict", "media_integrity", "changed_video"}:
+        return "检查保存目录中的原文件。必要时更换文件名后重新下载。"
+    if code in {"network_timeout", "network_unreachable", "server_error", "rate_limited"}:
+        return "网络恢复后可继续。若频繁中断，尝试降低并发连接数。"
+    if code.endswith(("code_required", "code_invalid")):
+        return "单独继续此项，输入有效的分享提取码。"
+    if record.status in {"interrupted", "stopped", "failed"}:
+        return "继续时会重新核对来源并尝试复用续传缓存。"
+    return ""
+
+
+def _default_suffix_for_candidate(candidate: VideoCandidate) -> str:
+    if candidate.source_type == "baidupan":
+        return ""
+    if candidate.source_type in {"youtube", "ytdlp"}:
+        return ".mp4"
+    if candidate.source_type in {"direct", "pikpak"}:
+        if candidate.container:
+            return "." + candidate.container.lstrip(".").lower()
+        suffix = Path(candidate.url.split("?", 1)[0]).suffix.lower()
+        return suffix if suffix else ".mp4"
+    return ".ts"
+
+
+def _deduplicate_candidates(candidates: list[VideoCandidate]) -> tuple[list[VideoCandidate], int]:
+    """Keep the first occurrence of each stable media identity. @codex-comment"""
+
+    unique: list[VideoCandidate] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        media_key = _candidate_media_key(candidate)
+        if media_key in seen:
+            continue
+        seen.add(media_key)
+        unique.append(candidate)
+    return unique, len(candidates) - len(unique)
+
+
+def _completed_media_keys(records: list[DownloadRecord]) -> set[str]:
+    keys = set()
+    for record in records:
+        if record.status not in {"completed", "subtitle_pending"} or not record.media_key or not record.output_path:
+            continue
+        try:
+            path = Path(record.output_path).expanduser()
+            if record.source_type == "baidupan":
+                if path.is_dir():
+                    keys.add(record.media_key)
+            elif path.is_file() and path.stat().st_size >= max(1, record.bytes_done):
+                keys.add(record.media_key)
+        except (OSError, RuntimeError):
+            continue
+    return keys
+
+
+def _duplicate_queue_indices(
+    queue: list[tuple[VideoCandidate, Path]],
+    history_records: list[DownloadRecord],
+) -> set[int]:
+    """Find queue items backed by an existing target or an available completed-history output. @codex-comment"""
+
+    completed_media = _completed_media_keys(history_records)
+    duplicates: set[int] = set()
+    for index, (candidate, output_path) in enumerate(queue):
+        target_exists = candidate.source_type != "baidupan" and output_path.exists()
+        if target_exists or _candidate_media_key(candidate) in completed_media:
+            duplicates.add(index)
+    return duplicates
+
+
+def _filter_duplicate_queue(
+    queue: list[tuple[VideoCandidate, Path]],
+    history_records: list[DownloadRecord],
+) -> tuple[list[tuple[VideoCandidate, Path]], int]:
+    """Remove existing or already completed media while preserving queue order. @codex-comment"""
+
+    duplicate_indices = _duplicate_queue_indices(queue, history_records)
+    return (
+        [item for index, item in enumerate(queue) if index not in duplicate_indices],
+        len(duplicate_indices),
+    )
+
+
+def _available_output_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for index in range(1, 1000):
+        candidate = path.with_name(f"{path.stem} ({index}){path.suffix}")
+        if not candidate.exists():
+            return candidate
+    return path.with_name(f"{path.stem}-{int(time.time())}{path.suffix}")
+
+
+def _plan_output_paths(
+    candidates: list[VideoCandidate],
+    output_dir: Path,
+    requested_file_name: str,
+    avoid_existing: bool = True,
+) -> list[tuple[VideoCandidate, Path]]:
+    """Reserve unique file paths while mapping provider-managed directory jobs to their root. @codex-comment"""
+
+    reserved: set[Path] = set()
+    result: list[tuple[VideoCandidate, Path]] = []
+    for candidate in candidates:
+        if candidate.source_type == "baidupan":
+            result.append((candidate, output_dir))
+            continue
+        if len(candidates) == 1:
+            file_name = sanitize_file_name(requested_file_name, "video")
+        else:
+            file_name = sanitize_file_name(candidate.title.split(" / ", 1)[0], "video")
+        if not Path(file_name).suffix:
+            file_name += _default_suffix_for_candidate(candidate)
+        path = output_dir / file_name
+        if (avoid_existing and path.exists()) or path in reserved:
+            for index in range(1, 1000):
+                alternative = path.with_name(f"{path.stem} ({index}){path.suffix}")
+                if (not avoid_existing or not alternative.exists()) and alternative not in reserved:
+                    path = alternative
+                    break
+        reserved.add(path)
+        result.append((candidate, path))
+    return result

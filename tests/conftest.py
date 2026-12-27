@@ -4,11 +4,11 @@ import tkinter as tk
 
 import pytest
 
-import m3u8_desktop_app
-
 
 @pytest.fixture(scope="session")
 def _desktop_window(tmp_path_factory):
+    import m3u8_desktop_app
+
     try:
         app = m3u8_desktop_app.UniversalVideoDownloaderApp(data_dir=tmp_path_factory.mktemp("desktop-ui"))
     except tk.TclError as exc:
@@ -23,7 +23,15 @@ def _desktop_window(tmp_path_factory):
 
 @pytest.fixture
 def desktop_ui(_desktop_window, tmp_path):
+    import m3u8_desktop_app
+
     app = _desktop_window
+    app.inspector.close()
+    app._clear_schedule()
+    app.preferences_path = tmp_path / "desktop_preferences.json"
+    app.settings = m3u8_desktop_app.DesktopPreferences(notify=False)
+    if app.theme.dark:
+        app.theme.set_dark(False)
     app.is_downloading = False
     app.is_analyzing = False
     app.current_candidate = None

@@ -1,0 +1,3 @@
+# Keep the append-only review ledger in Git, not in source distributions.
+/.vemo export-ignore
+/.vemo/** export-ignore

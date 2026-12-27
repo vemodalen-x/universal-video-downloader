@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.0.0
+
+- v1.5 milestone: bounded link rediscovery and read-only checks of completed files.
+- v1.6 milestone: media filters, track details and opt-in still previews.
+- v1.7 milestone: delayed starts, archive planning, ordering and transfer limits.
+- v1.8 milestone: desktop preferences, light/dark themes and manual release checks.
+- v2.0 integration: selected-task inspector, shared planning services and lower navigation repaint cost.
+
+Includes Windows x64 setup and portable builds, the Linux amd64 DEB and SHA-256 checksums. Older generic HTTP and HLS tasks need manual selection when their identity cannot be verified. Existing records, media and caches are retained.
+
 ## v1.4.2
 
 - Defer the active transfer and continue with the next item. Retry deferred tasks later using available resume data.

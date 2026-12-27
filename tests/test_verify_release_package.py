@@ -78,6 +78,7 @@ def test_scan_package_accepts_valid_archive(tmp_path: Path) -> None:
     ("user-screenshot.png", b"synthetic"),
     ("private/desktop_ui.png", b"synthetic"),
     ("history.json", b"{}"),
+    ("desktop_preferences.json", b"{}"),
     ("history.sqlite3", b"synthetic"),
     ("history.sqlite3-shm", b"synthetic"),
     ("history.sqlite3-wal", b"synthetic"),
@@ -122,7 +123,7 @@ def test_task_ui_assets_are_scoped_and_history_is_private(tmp_path):
         sheet.parent.mkdir(parents=True)
         sheet.write_bytes(data)
     scan_native_bundle(root)
-    for name in ("history.sqlite3-wal", "history.queue-lock", "HISTORY.QUEUE-LOCK-journal"):
+    for name in ("history.sqlite3-wal", "history.queue-lock", "HISTORY.QUEUE-LOCK-journal", "desktop_preferences.json"):
         history = root / name
         history.write_bytes(b"test")
         with pytest.raises(PackageScanError, match="local task history"):
@@ -363,6 +364,7 @@ def test_scan_package_rejects_missing_sibling_checksum(tmp_path: Path) -> None:
         "browser-extension/manifest.json:backup",
         "download.part",
         "_internal/history.queue-lock",
+        "_internal/desktop_preferences.json",
         "HISTORY.QUEUE-LOCK-journal",
     ],
 )
