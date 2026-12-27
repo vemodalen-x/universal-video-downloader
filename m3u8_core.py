@@ -19,7 +19,7 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from queue import Empty, Queue
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
@@ -540,14 +540,60 @@ def _looks_like_media_document(chunk: bytes) -> bool:
     )
 
 
+class _ByteRateLimiter:
+    """Share a single bytes/second budget across one job's streaming requests. @codex-comment"""
+
+    _TIMER_SLACK = 0.020  # Allow one coarse Windows timer tick, not idle-time bursts.
+
+    def __init__(self, rate: int, stop: threading.Event, pause: threading.Event, workers: int = 1) -> None:
+        self._rate = rate
+        self._stop = stop
+        self._pause = pause
+        # Bound aggregate read-ahead to about 1/8 second, retaining enough bytes for media sniffing.
+        self._chunk_size = max(64, rate // (8 * workers))
+        self._lock = threading.Lock()
+        self._deadline: float | None = None
+
+    def stream(self, response: requests.Response, chunk_size: int) -> Iterator[bytes]:
+        """Reserve actual bytes in order, including read time; never sleep under the lock. @codex-comment"""
+        started = time.perf_counter()
+        for chunk in response.iter_content(chunk_size=min(chunk_size, self._chunk_size)):
+            with self._lock:
+                if self._deadline is None or started - self._deadline > self._TIMER_SLACK:
+                    self._deadline = started
+                self._deadline += len(chunk) / self._rate
+                deadline = self._deadline
+            delay = deadline - time.perf_counter()
+            if delay > 0 and self._stop.wait(delay):
+                raise HlsError("任务已停止")
+            while not self._pause.wait(0.2):
+                if self._stop.is_set():
+                    raise HlsError("任务已停止")
+            if self._stop.is_set():
+                raise HlsError("任务已停止")
+            yield chunk
+            started = time.perf_counter()
+
+
+def _stream_content(
+    response: requests.Response, chunk_size: int, limiter: _ByteRateLimiter | None
+) -> Iterator[bytes]:
+    """Return the original requests iterator unchanged for unlimited transfers. @codex-comment"""
+    if limiter is None:
+        return response.iter_content(chunk_size=chunk_size)
+    return limiter.stream(response, chunk_size)
+
+
 def fetch_binary(
     url: str,
     path: Path,
     headers: Optional[dict[str, str]] = None,
     stop_event: Optional[threading.Event] = None,
     chunk_size: int = 256 * 1024,
+    *,
+    limiter: _ByteRateLimiter | None = None,
 ) -> int:
-    """Resume a whole segment, allowing one fresh request after a rejected offset."""
+    """Resume a segment, charging only streamed bytes and restarting once on a bad offset. @codex-comment"""
 
     start_at = path.stat().st_size if path.exists() else 0
     while True:
@@ -579,7 +625,7 @@ def fetch_binary(
             limit = bounds[1] + 1 if bounds else total
             written = start_at
             with path.open("ab" if start_at else "wb") as handle:
-                for chunk in response.iter_content(chunk_size=chunk_size):
+                for chunk in _stream_content(response, chunk_size, limiter):
                     if stop_event and stop_event.is_set():
                         raise HlsError("任务已停止")
                     if not written and _looks_like_media_document(chunk):
@@ -600,8 +646,10 @@ def fetch_binary_range(
     headers: Optional[dict[str, str]] = None,
     stop_event: Optional[threading.Event] = None,
     chunk_size: int = 256 * 1024,
+    *,
+    limiter: _ByteRateLimiter | None = None,
 ) -> int:
-    """Fetch one exact HLS byte range and resume only within that interval."""
+    """Stream one exact HLS interval under the job budget, resuming only within it. @codex-comment"""
 
     if byte_range.offset < 0 or byte_range.length <= 0:
         raise HlsError("HLS 字节范围无效")
@@ -624,7 +672,7 @@ def fetch_binary_range(
         if response.status_code != 206 or bounds != (request_start, request_end):
             raise HlsError("服务器未按请求返回 HLS 字节范围")
         with path.open("ab" if written else "wb") as handle:
-            for chunk in response.iter_content(chunk_size=chunk_size):
+            for chunk in _stream_content(response, chunk_size, limiter):
                 if stop_event and stop_event.is_set():
                     raise HlsError("任务已停止")
                 if not chunk:
@@ -2010,21 +2058,27 @@ def candidate_identity(candidate: VideoCandidate) -> tuple[str, str, str]:
     return candidate.source_type, stable_url, candidate.resolution.lower()
 
 
+_VOLATILE_QUERY_FIELDS = frozenset({
+    "token", "access_token", "auth", "authorization", "signature", "sig", "sign",
+    "expires", "expiry", "exp", "policy", "key-pair-id", "hmac", "hdnts", "hdnea",
+    "password", "pwd", "passcode", "pass_code", "s_code", "cookie", "api_key",
+    "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires", "x-amz-security-token",
+    "x-amz-signature", "x-amz-signedheaders", "x-goog-algorithm", "x-goog-credential",
+    "x-goog-date", "x-goog-expires", "x-goog-signature", "x-goog-signedheaders",
+})
+
+
 def media_identity_url(value: str) -> str:
     """Keep resource selectors for in-memory matching/hashing; never use this value in logs."""
 
-    volatile = {
-        "token", "access_token", "auth", "authorization", "signature", "sig", "sign",
-        "expires", "expiry", "exp", "policy", "key-pair-id", "hmac", "hdnts", "hdnea",
-        "password", "pwd", "passcode", "pass_code", "s_code", "cookie", "api_key",
-    }
     parsed = urlsplit(value.strip())
-    query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
-             if key.lower() not in volatile and not key.lower().startswith(("x-amz-", "x-goog-"))]
+    # Order, repeated fields and exact encoding can all select different resources.
+    query = [field for field in parsed.query.split("&")
+             if field.partition("=")[0].lower() not in _VOLATILE_QUERY_FIELDS] if parsed.query else []
     # Logging removes path credentials; identity must retain resource distinctions.
     public_parts = urlsplit(redact_url(value))
     base = urlunsplit(public_parts._replace(path=parsed.path))
-    return base + ("?" + urlencode(sorted(query)) if query else "")
+    return base + ("?" + "&".join(query) if query else "")
 
 
 def rank_candidates(candidates: Iterable[VideoCandidate]) -> list[VideoCandidate]:
@@ -2107,9 +2161,19 @@ def default_history_path() -> Path:
 
 
 def classify_error(error: object) -> UserFacingError:
-    """Translate network and dependency failures into concise recovery guidance."""
+    """Prefer explicit integrity failures over generic matches in redacted diagnostics. @codex-comment"""
 
     detail = redact_sensitive_text(str(error))
+    if "无法确认直链缓存来源" in detail:
+        return UserFacingError("changed_video", "无法确认直链缓存来源", "已保留原缓存。", "请核对来源并使用新的文件名。", False)
+    if detail.startswith("续传缓存与当前播放列表不一致"):
+        return UserFacingError("changed_video", "分片布局已改变", detail, "请检查视频版本或另选保存位置。", False)
+    if detail.startswith("媒体文件校验失败"):
+        if re.search(r"[/\\\r\n]|\[(?:WinError|Errno)\b|Traceback", detail):
+            detail = "媒体文件校验失败"
+        return UserFacingError(
+            "media_integrity", "文件校验失败", detail, "请检查原文件，必要时更换文件名后重新下载。", False
+        )
     lowered = detail.lower()
     if "保存位置已有同名文件" in detail:
         return UserFacingError("output_conflict", "同名文件已存在", "已保留原文件和下载缓存。", "请检查原文件或另选保存位置。", False, detail)
@@ -2343,8 +2407,9 @@ def _publish_new_file(staged: Path, target: Path) -> None:
 def save_hls_subtitles(
     output: Path, tracks: tuple[SubtitleTrack, ...], headers: dict[str, str],
     stop: threading.Event, callback: EventCallback | None = None,
+    *, limiter: _ByteRateLimiter | None = None,
 ) -> tuple[str, ...]:
-    """Publish VTT sidecars independently and return the languages still outstanding."""
+    """Stream VTT sidecars under the optional job budget and return outstanding languages. @codex-comment"""
     pending = {track.language for track in tracks}
     for track in tracks:
         if stop.is_set():
@@ -2365,7 +2430,7 @@ def save_hls_subtitles(
             with _http_session().get(track.url, headers=headers, stream=True, timeout=(10, 15)) as response:
                 response.raise_for_status()
                 data = bytearray()
-                for chunk in response.iter_content(chunk_size=64 * 1024):
+                for chunk in _stream_content(response, 64 * 1024, limiter):
                     data.extend(chunk)
                     if stop.is_set() or len(data) > 8 * 1024 * 1024:
                         raise HlsError("字幕下载已停止或字幕过大")
@@ -2386,6 +2451,15 @@ def save_hls_subtitles(
     return tuple(sorted(pending))
 
 
+def subtitle_limiter(rate: int, stop: threading.Event) -> _ByteRateLimiter | None:
+    """Caption-only recovery has a stop event but no pause control. @codex-comment"""
+    if not rate:
+        return None
+    ready = threading.Event()
+    ready.set()
+    return _ByteRateLimiter(rate, stop, ready)
+
+
 class DownloadJob:
     def __init__(
         self,
@@ -2401,8 +2475,9 @@ class DownloadJob:
         subtitles: tuple[SubtitleTrack, ...] = (),
         *,
         overwrite_existing: bool = False,
+        bandwidth_limit: int = 0,
     ) -> None:
-        """Prepare an HLS job and adopt resumable data for the same stable media/output identity. @codex-comment"""
+        """Adopt matching HLS cache data and share one optional bytes/s limit across workers. @codex-comment"""
 
         self.playlist = playlist
         self.output_path = output_path
@@ -2414,6 +2489,11 @@ class DownloadJob:
         self.pause_event = threading.Event()
         self.pause_event.set()
         self.stop_event = threading.Event()
+        self.bandwidth_limit = max(0, int(bandwidth_limit))
+        self._limiter = (
+            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event, self.concurrency)
+            if self.bandwidth_limit else None
+        )
         self.lock = threading.Lock()
         self.combine_lock = threading.Lock()
         self.status: dict[int, str] = {}
@@ -2429,6 +2509,7 @@ class DownloadJob:
         self.overwrite_existing = overwrite_existing
         self.bytes_done = 0
         self.resume_key = resume_key or redact_url(playlist.url)
+        self._managed_resume = bool(resume_key)
         self.cache_dir = self._cache_root()
         self._adopt_legacy_cache()
         self.segment_dir = self.cache_dir / "segments"
@@ -2493,7 +2574,9 @@ class DownloadJob:
             if self.subtitles:
                 _emit(self.callback, "subtitles_started", output=str(self.output_path),
                       pending_subtitles=tuple(track.language for track in self.subtitles))
-            missing = save_hls_subtitles(self.output_path, self.subtitles, self.headers, self.stop_event, self.callback)
+            missing = save_hls_subtitles(
+                self.output_path, self.subtitles, self.headers, self.stop_event, self.callback, limiter=self._limiter
+            )
             _emit(self.callback, "completed", output=str(self.output_path), pending_subtitles=missing)
         except Exception as exc:
             _emit(self.callback, "fatal", message=str(exc))
@@ -2561,8 +2644,16 @@ class DownloadJob:
     def _prepare(self) -> None:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self.segment_dir.mkdir(parents=True, exist_ok=True)
-        if self.refresh_page and (self.manifest_path.exists() or any(self.segment_dir.iterdir())):
-            if not self._compatible_manifest(_hls_manifest(self.cache_dir, self.output_path)):
+        if any(self.segment_dir.iterdir()):
+            manifest = _hls_manifest(self.cache_dir, self.output_path)
+            if self.refresh_page:
+                compatible = self._compatible_manifest(manifest)
+            elif not self._managed_resume and not self.manifest_path.exists():
+                # Standalone range jobs may start with only their exact URL-keyed partial file.
+                compatible = all(path.suffix == ".part" for path in self.segment_dir.iterdir())
+            else:
+                compatible = self._compatible_standard_manifest(manifest)
+            if not compatible:
                 raise HlsError("续传缓存与当前播放列表不一致；已保留缓存，请检查版本或另存文件")
         statuses = {}
         bytes_done = 0
@@ -2618,6 +2709,7 @@ class DownloadJob:
         raise last_error or HlsError("未知下载错误")
 
     def _download_segment(self, segment: Segment) -> None:
+        """Charge full and ranged segments to the same job, excluding existing cache hits. @codex-comment"""
         if self.refresh_page:
             with self.refresh_lock:
                 active = self.refreshed_playlist or self.playlist
@@ -2633,6 +2725,7 @@ class DownloadJob:
             return
 
         part_path = final_path.with_suffix(final_path.suffix + ".part")
+        limits = {"limiter": self._limiter} if self._limiter else {}
         if segment.byte_range:
             fetch_binary_range(
                 segment.url,
@@ -2640,9 +2733,10 @@ class DownloadJob:
                 segment.byte_range,
                 headers=self.headers,
                 stop_event=self.stop_event,
+                **limits,
             )
         else:
-            fetch_binary(segment.url, part_path, headers=self.headers, stop_event=self.stop_event)
+            fetch_binary(segment.url, part_path, headers=self.headers, stop_event=self.stop_event, **limits)
 
         if segment.key:
             decrypted = self._decrypt_segment(segment, part_path.read_bytes())
@@ -2660,6 +2754,29 @@ class DownloadJob:
         with self.lock:
             self.bytes_done += final_path.stat().st_size
 
+    def _compatible_standard_manifest(self, manifest: dict) -> bool:
+        """A stable media key alone does not prove that cached segment indices still match. @codex-comment"""
+        url, rows = manifest.get("playlist_url"), manifest.get("segments")
+        if not isinstance(url, str) or not isinstance(rows, list) or len(rows) != len(self.playlist.segments):
+            return False
+        if manifest.get("version") != 2 or manifest.get("legacy_media_key") != _legacy_hls_media_key(self.playlist.url):
+            return False
+        for row, segment in zip(rows, self.playlist.segments):
+            if not isinstance(row, dict) or not isinstance(row.get("url"), str):
+                return False
+            old, new = dict(row), asdict(segment)
+            old.pop("route_path", None)
+            old.pop("url")
+            current = new.pop("url")
+            # Older manifests only carry the redacted URL. Never guess lost query selectors.
+            if old.pop("resource_key", None) != _legacy_hls_media_key(current):
+                return False
+            old["key"] = _manifest_key_reference(old.get("key"))
+            new["key"] = _manifest_key_reference(new["key"])
+            if old != new:
+                return False
+        return True
+
     def _compatible_manifest(self, manifest: dict) -> bool:
         url, rows = manifest.get("playlist_url"), manifest.get("segments")
         identity = javrate_stream_identity(self.refresh_page, self.playlist.url)
@@ -2672,6 +2789,7 @@ class DownloadJob:
                 return False
             path = _javrate_cdn_path(segment.url)
             old = {**row, "url": path}
+            old.pop("resource_key", None)
             new = {**asdict(segment), "url": path}
             old_path = old.pop("route_path", "") if manifest.get("version") == 2 else _javrate_cdn_path(row["url"])
             old["key"] = _manifest_key_reference(old.get("key"))
@@ -2756,6 +2874,7 @@ class DownloadJob:
         for segment in self.playlist.segments:
             row = asdict(segment)
             row["url"] = redact_url(segment.url)
+            row["resource_key"] = _legacy_hls_media_key(segment.url)
             row["route_path"] = _javrate_cdn_path(segment.url)
             row["key"] = _manifest_key_reference(row["key"])
             segments.append(row)
@@ -2769,7 +2888,9 @@ class DownloadJob:
             "status": self.status,
             "errors": self.errors,
         }
-        self.manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        staging = self.manifest_path.with_suffix(".tmp")
+        staging.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        staging.replace(self.manifest_path)
 
     def _segment_path(self, segment: Segment) -> Path:
         return self.segment_dir / segment.file_name
@@ -3069,10 +3190,14 @@ class YouTubeDownloadJob:
         callback: Optional[EventCallback] = None,
         preferences: Optional[DownloadPreferences] = None,
         overwrite_existing: bool = False,
+        *,
+        bandwidth_limit: int = 0,
     ) -> None:
+        """Keep yt-dlp's existing concurrency unless a bytes/s limit is requested. @codex-comment"""
         self.url = url
         self.output_path = output_path
         self.concurrency = max(1, min(16, concurrency))
+        self.bandwidth_limit = max(0, int(bandwidth_limit))
         self.referer = referer
         self.callback = callback
         self.preferences = preferences or DownloadPreferences()
@@ -3140,6 +3265,10 @@ class YouTubeDownloadJob:
                     "file_access_retries": 10,
                 }
             )
+            if self.bandwidth_limit:
+                # Fragment downloaders may each apply ratelimit independently.
+                options["ratelimit"] = self.bandwidth_limit
+                options["concurrent_fragment_downloads"] = 1
             if self.overwrite_existing:
                 options["overwrites"] = True
             with yt_dlp.YoutubeDL(options) as ydl:
@@ -3248,18 +3377,31 @@ class DirectDownloadJob:
         resume_key: str = "",
         retries: int = DIRECT_DOWNLOAD_RETRIES,
         retry_backoff_seconds: float = DIRECT_RETRY_BACKOFF_SECONDS,
+        *,
+        bandwidth_limit: int = 0,
     ) -> None:
+        """Keep one optional bytes/s limit across ranges and retries for this output. @codex-comment"""
         self.url = url
         self.output_path = output_path
         self.headers = headers or make_headers(_default_referer(url))
         self.callback = callback
         self.url_refresher = url_refresher
         self.resume_key = resume_key or media_identity_url(url)
+        # Providers with their own refresh callback supply a stable file ID rather than a CDN URL.
+        resource = self.resume_key if url_refresher and resume_key else media_identity_url(url)
+        self._resource_key = hashlib.sha256(f"direct-v2|{resource}".encode()).hexdigest()
+        self._require_identity = bool(resume_key) or "?" in resource
+        self._identity_saved = False
         self.retries = max(0, min(10, retries))
         self.retry_backoff_seconds = max(0.0, min(10.0, retry_backoff_seconds))
         self.pause_event = threading.Event()
         self.pause_event.set()
         self.stop_event = threading.Event()
+        self.bandwidth_limit = max(0, int(bandwidth_limit))
+        self._limiter = (
+            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event)
+            if self.bandwidth_limit else None
+        )
         self.cache_dir = self._cache_root()
         self.lock = threading.Lock()
         self.last_done = 0
@@ -3362,7 +3504,7 @@ class DirectDownloadJob:
         raise last_error or HlsError("直链下载未完成，已保留内部续传缓存。")
 
     def _download_attempt(self, part_path: Path) -> None:
-        """Validate response boundaries before appending, and publish only a nonempty complete object."""
+        """Stream new bytes under the job budget and validate range boundaries before appending. @codex-comment"""
 
         start_at = part_path.stat().st_size if part_path.exists() else 0
         while not self.stop_event.is_set():
@@ -3424,7 +3566,7 @@ class DirectDownloadJob:
                 self._emit_download_progress(written, total_size)
 
                 with part_path.open(mode) as handle:
-                    for chunk in response.iter_content(chunk_size=512 * 1024):
+                    for chunk in _stream_content(response, 512 * 1024, self._limiter):
                         while not self.pause_event.wait(0.2):
                             if self.stop_event.is_set():
                                 return
@@ -3514,18 +3656,26 @@ class DirectDownloadJob:
             self._remember_response(response, total_size)
             with self._resume_path().open("rb") as cached:
                 first_byte = cached.read(1)
-            if next(response.iter_content(chunk_size=2), b"") != first_byte:
+            if next(_stream_content(response, 2, self._limiter), b"") != first_byte:
                 raise DirectResumeError("完整缓存与服务器的校验数据不一致，已保留续传缓存。")
 
     def _load_resume_metadata(self, part_path: Path) -> None:
-        """Restore only size and a hashed strong validator; legacy caches remain resumable."""
+        """Require proof of the exact resource before trusting managed partial bytes. @codex-comment"""
 
-        if not part_path.exists() or part_path.stat().st_size == 0 or not self._metadata_path().exists():
+        if not part_path.exists() or part_path.stat().st_size == 0:
+            return
+        if not self._metadata_path().exists():
+            if self._require_identity:
+                raise DirectResumeError("无法确认直链缓存来源，已保留缓存，请换文件名下载。")
             return
         try:
             metadata = json.loads(self._metadata_path().read_text(encoding="utf-8"))
             size = metadata["size"]
             etag_hash = metadata["etag_hash"]
+            if self._require_identity or "resource_key" in metadata:
+                if metadata.get("resource_key") != self._resource_key:
+                    raise DirectResumeError("无法确认直链缓存来源，已保留缓存，请换文件名下载。")
+                self._identity_saved = True
             if type(size) is not int or size < 0 or not isinstance(etag_hash, str):
                 raise ValueError("invalid metadata")
             if etag_hash and not re.fullmatch(r"[a-f0-9]{64}", etag_hash):
@@ -3546,11 +3696,12 @@ class DirectDownloadJob:
         size = total_size or self.expected_size
         if self.expected_size and size != self.expected_size:
             raise DirectResumeError("媒体总大小在续传过程中发生变化，已保留内部续传缓存。")
-        if (size, etag_hash) != (self.expected_size, self.expected_etag_hash):
-            metadata = {"size": size, "etag_hash": etag_hash}
+        if not self._identity_saved or (size, etag_hash) != (self.expected_size, self.expected_etag_hash):
+            metadata = {"size": size, "etag_hash": etag_hash, "resource_key": self._resource_key}
             temp = self._metadata_path().with_suffix(".tmp")
             temp.write_text(json.dumps(metadata), encoding="utf-8")
             temp.replace(self._metadata_path())
+            self._identity_saved = True
         self.expected_size = size
         self.expected_etag_hash = etag_hash
         self._if_range = strong_etag
@@ -3560,6 +3711,8 @@ class DirectDownloadJob:
 
         legacy_path = self.output_path.with_suffix(self.output_path.suffix + ".part")
         if not resume_path.exists() and legacy_path.exists():
+            if self._require_identity:
+                raise DirectResumeError("无法确认直链缓存来源，旧文件已保留，请换文件名下载。")
             legacy_path.replace(resume_path)
 
     def _remove_empty_resume_dirs(self) -> None:
