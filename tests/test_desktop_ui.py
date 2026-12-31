@@ -474,7 +474,7 @@ def test_live_controls_follow_the_job_across_pages(window):
     app.log_button.invoke()
     app.update()
     assert app.dock.winfo_ismapped() and app.active_name.cget("text") == "clip.ts"
-    assert app.pause_button.instate(["!disabled"]) and app.new_button.instate(["disabled"])
+    assert app.pause_button.instate(["!disabled"]) and app.new_button.instate(["!disabled"])
     app.locate_button.invoke()
     app.update()
     tree = app.history_tree
