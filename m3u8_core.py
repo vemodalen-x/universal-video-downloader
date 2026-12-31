@@ -2632,7 +2632,7 @@ class DownloadJob:
                 bytes_written = output.tell()
             if bytes_written <= 0:
                 raise HlsError("导出的媒体文件为空，已拒绝发布")
-            if require_all and not self.overwrite_existing:
+            if not require_all or not self.overwrite_existing:
                 _publish_new_file(temp_output, target)
             else:
                 temp_output.replace(target)
@@ -2975,6 +2975,8 @@ class BaiduPanDownloadJob:
     """Run an authorized Baidu share transfer/download through the pinned local connector. @codex-comment"""
 
     progress_total = 100
+    # The connector persists savedir globally, not per command or working directory.
+    _connector_lock = threading.Lock()
 
     def __init__(
         self,
@@ -3017,6 +3019,21 @@ class BaiduPanDownloadJob:
     def run(self) -> None:
         """Validate authorization, download the complete share, and emit queue-compatible events. @codex-comment"""
 
+        if not self._connector_lock.acquire(blocking=False):
+            _emit(self.callback, "log", level="info", message="正在等待其他项目释放百度网盘连接器。")
+            while not self._connector_lock.acquire(timeout=0.1):
+                if self.stop_event.is_set():
+                    _emit(self.callback, "stopped")
+                    return
+        try:
+            if self.stop_event.is_set():
+                _emit(self.callback, "stopped")
+                return
+            self._run_exclusive()
+        finally:
+            self._connector_lock.release()
+
+    def _run_exclusive(self) -> None:
         try:
             canonical_url, code = _baidupan_share_reference(self.source_url, self.access_code)
             connector = find_baidupcs_executable(self.connector_path)
@@ -3346,13 +3363,15 @@ class YouTubeDownloadJob:
         if self.last_filename and self.last_filename.exists():
             return self.last_filename
 
-        stem = self.output_path.stem
+        if not self.output_path.parent.is_dir():
+            return self.output_path
+        stem = self.output_path.with_suffix("")
         candidates = [
             path
-            for path in self.output_path.parent.glob(stem + ".*")
-            if path.is_file()
-            and not path.name.endswith((".part", ".ytdl", ".temp"))
+            for path in self.output_path.parent.iterdir()
+            if path.with_suffix("") == stem
             and path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+            and path.is_file()
         ]
         if candidates:
             return max(candidates, key=lambda path: path.stat().st_mtime)

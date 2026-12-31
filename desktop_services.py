@@ -104,6 +104,60 @@ def _duplicate_queue_indices(
     return duplicates
 
 
+class ProjectClaims:
+    """Snapshot other projects' reservations on the Tk thread before dispatch. @codex-comment"""
+
+    # Both backends derive more names from the stem, including <stem>.<language>.vtt
+    # and <stem>.partial.ts. Recovery may not know all language codes until discovery.
+    _templated = {"hls", "youtube", "ytdlp"}
+
+    def __init__(self, records: list[DownloadRecord]):
+        self.ids = {r.record_id for r in records}
+        self.media = {r.media_key for r in records if r.media_key}
+        self.paths: set[Path] = set()
+        self.parents: set[Path] = set()
+        self.templates: set[Path] = set()
+        self.prefixes: set[Path] = set()
+        for row in records:
+            if row.output_path:
+                path = self._target(Path(row.output_path))
+                if row.source_type in self._templated and path.name:
+                    self.templates.add(path.with_suffix(""))
+                self.paths.add(path)
+                self.parents.update(path.parents)
+        for path in self.paths | self.parents:
+            self.prefixes.update(self._prefixes(path))
+
+    @staticmethod
+    def _prefixes(path: Path):
+        for i, char in enumerate(path.name):
+            if char == "." and path.name[:i].strip("."):
+                yield path.with_name(path.name[:i])
+
+    @staticmethod
+    def _target(path: Path) -> Path:
+        try:
+            return path.expanduser().resolve()
+        except (OSError, RuntimeError):
+            return path.absolute()
+
+    def conflicts(self, media_key: str, output: Path, source_type: str, record_id: str = "") -> bool:
+        if not self.ids:
+            return False
+        if record_id in self.ids or media_key and media_key in self.media:
+            return True
+        path = self._target(output)
+        if path in self.paths or path in self.parents or not self.paths.isdisjoint(path.parents):
+            return True
+        if source_type in self._templated and path.name:
+            stem = path.with_suffix("")
+            if stem in self.templates or stem in self.prefixes:
+                return True
+        return bool(self.templates) and any(
+            not self.templates.isdisjoint(self._prefixes(part)) for part in (path, *path.parents)
+        )
+
+
 def _filter_duplicate_queue(
     queue: list[tuple[VideoCandidate, Path]],
     history_records: list[DownloadRecord],
