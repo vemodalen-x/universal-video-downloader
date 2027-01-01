@@ -220,7 +220,8 @@ def test_recent_queue_includes_only_recovery_selection_in_execution_order(window
     try:
         app.batch_button.invoke()
         assert app.history_tree.ids == ["3", "1"]
-        app.update()
+        # This synthetic queue has no worker to end the indeterminate progress animation.
+        app.update_idletasks()
         assert app.batch_button.winfo_ismapped()
         assert app.batch_button.winfo_rootx() + app.batch_button.winfo_width() <= app.filter_button.winfo_rootx()
         app.nav["全部状态"][0].invoke()
