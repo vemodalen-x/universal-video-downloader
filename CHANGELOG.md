@@ -1,6 +1,14 @@
 # Changelog
 
-## v2.1.0 (in development)
+## v2.5.0 (local preview)
+
+- v2.5: group actionable failures, undo the last journal deletion and minimize individual Windows projects to the tray.
+- v2.4: preview destinations and conflicts, group by date and host or transfer type, and avoid duplicate output names in large batches.
+- v2.3: filter by duration, maximum available resolution and exclusions. Preserve drafts on browser handoff.
+- v2.2: persist queue priorities and manual pauses, check local disk availability and adapt new admissions to source failures.
+- v2.1.1: share recovery discovery by source without blocking unrelated sources on network I/O.
+
+## v2.1.0 (development)
 
 - Schedule 1 to 6 simultaneous files across projects with per-file cancellation, priority and retries.
 - Add batches from the task center, see transfer speeds, reorder waiting items and pause supported downloads together.

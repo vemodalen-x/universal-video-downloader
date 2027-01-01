@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import os
 import re
+import operator
 import socket
 import ssl
 import stat
@@ -124,10 +125,35 @@ def _search_fields(candidate: VideoCandidate) -> dict[str, str]:
     }
 
 
+_COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "=": operator.eq}
+
+
+def _numeric_test(field, value):
+    match = re.fullmatch(r"(<=|>=|<|>|=)?([0-9]{1,7})([smhp]?)", value)
+    if not match or field not in {"duration", "height"}:
+        return None
+    symbol, size, unit = match.groups()
+    if (field == "height" and unit not in {"", "p"}) or (field == "duration" and unit == "p"):
+        return None
+    limit = int(size) * {"m": 60, "h": 3600}.get(unit, 1)
+    compare = _COMPARE[symbol or "="]
+
+    def test(candidate, fields):
+        actual = candidate.duration
+        if field == "height":
+            actual = max((int(p) for p in re.findall(r"\b([0-9]{1,5})p\b", fields["quality"])), default=0)
+        return actual > 0 and compare(actual, limit)
+
+    return test
+
+
 def filter_candidates(candidates: Iterable[VideoCandidate], query: str) -> list[int]:
     """Return original indices matching all terms; a field: prefix narrows an individual term. @codex-comment"""
     terms = []
     for word in query.casefold().split():
+        negative = word.startswith("-") and len(word) > 1
+        if negative:
+            word = word[1:]
         field, sep, value = word.partition(":")
         if not sep:
             field, value = "", word
@@ -137,7 +163,7 @@ def filter_candidates(candidates: Iterable[VideoCandidate], query: str) -> list[
             field = "subtitle"
         if value in _HEIGHTS and field == "quality":
             value = f"{_HEIGHTS[value]}p"
-        terms.append((field, value))
+        terms.append((field, value, negative, _numeric_test(field, value)))
 
     def matches(fields: dict[str, str], field: str, value: str) -> bool:
         if not field:
@@ -152,7 +178,8 @@ def filter_candidates(candidates: Iterable[VideoCandidate], query: str) -> list[
     for index, candidate in enumerate(candidates):
         if terms:
             fields = _search_fields(candidate)
-            if not all(matches(fields, field, value) for field, value in terms):
+            if any((test(candidate, fields) if test else matches(fields, field, value)) == negative
+                   for field, value, negative, test in terms):
                 continue
         result.append(index)
     return result

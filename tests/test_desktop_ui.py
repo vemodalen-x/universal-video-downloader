@@ -651,6 +651,7 @@ def test_defer_paused_file_then_resume_from_range_after_next_download(window):
         assert requests == [("/1.mp4", 0), ("/2.mp4", 0)]
         first, second = sorted(app.history_store.load(), key=lambda r: r.batch_index)
         assert (first.status, first.error_code, first.bytes_done) == ("stopped", "deferred", half)
+        assert not first.manual_hold
         assert app.batch_button.cget("text") == "最近一批"
         app.batch_button.invoke()
         app.status_menu.invoke("已暂缓")
