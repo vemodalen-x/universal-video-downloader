@@ -15,6 +15,7 @@ from tools.release_plan import matrix, release_tag, write_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v2.0.0"
+DEVELOPMENT_TAG = "v2.1.0"
 PACKAGES = (
     f"UniversalVideoDownloader-{TAG}-windows-x64-setup.exe",
     f"UniversalVideoDownloader-{TAG}-windows-x64.zip",
@@ -27,7 +28,7 @@ def test_previews_and_tags_use_same_builders(monkeypatch):
     output = subprocess.check_output([sys.executable, str(ROOT / "tools/release_plan.py")], text=True)
     key, _, data = output.strip().partition("=")
     version = json.loads((ROOT / "browser_extension/manifest.json").read_text(encoding="utf-8"))["version"]
-    assert key == "matrix" and json.loads(data) == matrix(release_tag(version, TAG))
+    assert key == "matrix" and json.loads(data) == matrix(release_tag(version, DEVELOPMENT_TAG))
     for tag in ("v1.4.0", "v1.4.1", "v1.4.2", TAG):
         assert matrix(tag) == [{"runner": "windows-2022", "platform": "windows-x64"},
                                {"runner": "ubuntu-22.04", "platform": "linux-amd64"}]
@@ -36,7 +37,7 @@ def test_previews_and_tags_use_same_builders(monkeypatch):
 @pytest.mark.parametrize("asset", ["version_info.txt", "bridge_version_info.txt"])
 def test_windows_versions_match_tag(asset):
     metadata = (ROOT / "assets" / asset).read_text(encoding="utf-8")
-    version = TAG[1:]
+    version = DEVELOPMENT_TAG[1:]
     parts = tuple(map(int, version.split("."))) + (0,)
     for field in ("filevers", "prodvers"):
         assert f"{field}={parts}" in metadata
@@ -94,7 +95,8 @@ def test_exact_inventory_and_linked_hashes(tmp_path, case):
 def test_download_links_and_notes_match_release():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-    assert notes.startswith(f"# Universal Video Downloader {TAG}\n")
+    assert notes.startswith(f"# Universal Video Downloader {DEVELOPMENT_TAG}\n")
+    assert f"\n# Universal Video Downloader {TAG}\n" in notes
     assert "候选版" not in readme + notes
     assert "/releases/download/v1.4.2/" not in readme
     assert f"/releases/tag/{TAG}\n" in readme
@@ -113,7 +115,7 @@ def test_packaged_version_without_windows_companion(monkeypatch, tmp_path):
     folder = tmp_path / "browser-extension"
     folder.mkdir()
     (folder / "manifest.json").write_bytes((ROOT / "browser_extension" / "manifest.json").read_bytes())
-    assert desktop_preferences._current_version() == TAG[1:]
+    assert desktop_preferences._current_version() == DEVELOPMENT_TAG[1:]
 
 
 def test_source_exports_exclude_local_governance_ledger():

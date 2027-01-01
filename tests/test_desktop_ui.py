@@ -592,6 +592,7 @@ def test_results_and_actions_fit_desktop_window(window, size):
 
 
 def test_defer_paused_file_then_resume_from_range_after_next_download(window):
+    window._apply_preferences(replace(window.settings, simultaneous=1))
     app = window
     half = 512 * 1024
     payload = b"a" * half + b"b" * half

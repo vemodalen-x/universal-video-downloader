@@ -450,10 +450,11 @@ class CoalescingEventBuffer:
         with self._lock:
             self._sequence += 1
             item = (self._sequence, event, payload)
+            transfer = payload.get("transfer")
             if event == "progress":
-                self._coalesced[(event, None)] = item
+                self._coalesced[(event, transfer)] = item
             elif event == "segment":
-                self._coalesced[(event, payload.get("index"))] = item
+                self._coalesced[(event, (transfer, payload.get("index")))] = item
             else:
                 if event != "log":
                     self._regular.extend(self._coalesced.values())
@@ -540,29 +541,38 @@ def _looks_like_media_document(chunk: bytes) -> bool:
     )
 
 
-class _ByteRateLimiter:
-    """Share a single bytes/second budget across one job's streaming requests. @codex-comment"""
+class BandwidthBudget:
+    """One client-wide reservation clock; stop and pause signals stay per file."""
 
     _TIMER_SLACK = 0.020  # Allow one coarse Windows timer tick, not idle-time bursts.
 
-    def __init__(self, rate: int, stop: threading.Event, pause: threading.Event, workers: int = 1) -> None:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._deadline: float | None = None
+
+    def reserve(self, started, seconds):
+        with self._lock:
+            if self._deadline is None or started - self._deadline > self._TIMER_SLACK:
+                self._deadline = started
+            self._deadline += seconds
+            return self._deadline
+
+
+class _ByteRateLimiter:
+    def __init__(self, rate: int, stop: threading.Event, pause: threading.Event, workers: int = 1,
+                 budget: BandwidthBudget | None = None) -> None:
         self._rate = rate
         self._stop = stop
         self._pause = pause
         # Bound aggregate read-ahead to about 1/8 second, retaining enough bytes for media sniffing.
         self._chunk_size = max(64, rate // (8 * workers))
-        self._lock = threading.Lock()
-        self._deadline: float | None = None
+        self._budget = budget or BandwidthBudget()
 
     def stream(self, response: requests.Response, chunk_size: int) -> Iterator[bytes]:
         """Reserve actual bytes in order, including read time; never sleep under the lock. @codex-comment"""
         started = time.perf_counter()
         for chunk in response.iter_content(chunk_size=min(chunk_size, self._chunk_size)):
-            with self._lock:
-                if self._deadline is None or started - self._deadline > self._TIMER_SLACK:
-                    self._deadline = started
-                self._deadline += len(chunk) / self._rate
-                deadline = self._deadline
+            deadline = self._budget.reserve(started, len(chunk) / self._rate)
             delay = deadline - time.perf_counter()
             if delay > 0 and self._stop.wait(delay):
                 raise HlsError("任务已停止")
@@ -2451,13 +2461,13 @@ def save_hls_subtitles(
     return tuple(sorted(pending))
 
 
-def subtitle_limiter(rate: int, stop: threading.Event) -> _ByteRateLimiter | None:
+def subtitle_limiter(rate: int, stop: threading.Event, budget: BandwidthBudget | None = None) -> _ByteRateLimiter | None:
     """Caption-only recovery has a stop event but no pause control. @codex-comment"""
     if not rate:
         return None
     ready = threading.Event()
     ready.set()
-    return _ByteRateLimiter(rate, stop, ready)
+    return _ByteRateLimiter(rate, stop, ready, budget=budget)
 
 
 class DownloadJob:
@@ -2476,6 +2486,7 @@ class DownloadJob:
         *,
         overwrite_existing: bool = False,
         bandwidth_limit: int = 0,
+        bandwidth_budget: BandwidthBudget | None = None,
     ) -> None:
         """Adopt matching HLS cache data and share one optional bytes/s limit across workers. @codex-comment"""
 
@@ -2491,7 +2502,7 @@ class DownloadJob:
         self.stop_event = threading.Event()
         self.bandwidth_limit = max(0, int(bandwidth_limit))
         self._limiter = (
-            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event, self.concurrency)
+            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event, self.concurrency, bandwidth_budget)
             if self.bandwidth_limit else None
         )
         self.lock = threading.Lock()
@@ -3398,6 +3409,7 @@ class DirectDownloadJob:
         retry_backoff_seconds: float = DIRECT_RETRY_BACKOFF_SECONDS,
         *,
         bandwidth_limit: int = 0,
+        bandwidth_budget: BandwidthBudget | None = None,
     ) -> None:
         """Keep one optional bytes/s limit across ranges and retries for this output. @codex-comment"""
         self.url = url
@@ -3418,7 +3430,7 @@ class DirectDownloadJob:
         self.stop_event = threading.Event()
         self.bandwidth_limit = max(0, int(bandwidth_limit))
         self._limiter = (
-            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event)
+            _ByteRateLimiter(self.bandwidth_limit, self.stop_event, self.pause_event, budget=bandwidth_budget)
             if self.bandwidth_limit else None
         )
         self.cache_dir = self._cache_root()

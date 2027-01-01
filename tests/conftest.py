@@ -30,6 +30,14 @@ def desktop_ui(_desktop_window, tmp_path):
     app._clear_schedule()
     app.preferences_path = tmp_path / "desktop_preferences.json"
     app.settings = m3u8_desktop_app.DesktopPreferences(notify=False)
+    app.dispatcher = m3u8_desktop_app.TaskScheduler(app.settings.simultaneous)
+    app.limit_selector.set(str(app.settings.simultaneous))
+    app._transfers = {}
+    app._foreground = None
+    app._submit_to = None
+    app._submit_token = None
+    app._group_count = 0
+    app._refresh_activity()
     if app.theme.dark:
         app.theme.set_dark(False)
     app.is_downloading = False

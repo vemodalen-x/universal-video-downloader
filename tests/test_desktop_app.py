@@ -2088,6 +2088,7 @@ def _finish_recovery(app):
 @pytest.mark.parametrize("action", ["selected", "filtered"])
 def test_restart_recovery_from_history_respects_order_settings_and_scope(desktop_ui, tmp_path, monkeypatch, action):
     app = desktop_ui
+    app._apply_preferences(replace(app.settings, simultaneous=1))
     _render_demo_candidates(app, 4)
     candidates = app.candidates.copy()
     prefs = DownloadPreferences("720p", ("en",), True, "vtt")

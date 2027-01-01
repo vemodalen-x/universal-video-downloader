@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.0 (in development)
+
+- Schedule 1 to 6 simultaneous files across projects with per-file cancellation, priority and retries.
+- Add batches from the task center, see transfer speeds, reorder waiting items and pause supported downloads together.
+- Share the direct, HLS and caption byte budget while retaining per-file controls and existing journals.
+
 ## v2.0.0
 
 - v1.5 milestone: bounded link rediscovery and read-only checks of completed files.

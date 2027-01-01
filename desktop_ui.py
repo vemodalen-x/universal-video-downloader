@@ -22,7 +22,7 @@ RAIL = "#F5F6F8"
 ACTIVE = {"queued", "downloading", "preparing", "paused"}
 FILTERS = (
     ("全部状态", "全部任务", "layers"),
-    ("进行中", "进行中", "circle-arrow-down"),
+    ("进行中", "下载队列", "circle-arrow-down"),
     ("未完成", "未完成", "clock-3"),
     ("需重试", "需重试", "circle-alert"),
     ("待补字幕", "待补字幕", "captions"),
@@ -563,12 +563,15 @@ class TaskList(tk.Canvas):
         self.hover_icon = self.pressed = self.last_body = None
         self.painted = {}
         self.live = (None, 0)
+        self.activity = {}
+        self.drag = None
         self.timer = None
         self.bind("<Configure>", self._resize)
         self.bind("<Motion>", self._hover)
         tooltip(self, self._hint)
         self.bind("<Leave>", lambda _: self._hover(None))
         self.bind("<Button-1>", self._click)
+        self.bind("<B1-Motion>", self._drag)
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Double-1>", self._double)
         bind_context(self, self._context, self._keyboard_context)
@@ -629,6 +632,8 @@ class TaskList(tk.Canvas):
         self.invalidate()
 
     def _reset_pointer(self):
+        self.drag = None
+        self.delete("drop")
         self.hover = self.hover_icon = self.pressed = self.last_body = None
         self.configure(cursor="")
 
@@ -661,6 +666,7 @@ class TaskList(tk.Canvas):
         if key and self._on_icon(event):
             icon = self.action("icon", self.rows[key])[0]
             return {"rotate-cw": "重试", "pause": "暂停", "play": "继续下载",
+                    "layers": "转到所属项目", "clock-3": "优先下载",
                     "captions": "补下载字幕", "folder-open": "打开文件夹"}.get(icon)
         return None
 
@@ -679,6 +685,7 @@ class TaskList(tk.Canvas):
         return key, row.status, row.output_path, self.action("icon", row)
 
     def _click(self, event):
+        self.drag = None
         self.focus_set()
         key = self._at(event)
         if not key:
@@ -698,8 +705,31 @@ class TaskList(tk.Canvas):
         else:
             self.selection_set(key)
             self.last_body = self._target(key)
+            if self.action("draggable", key):
+                self.drag = (key, event.y)
+
+    def _drag(self, event):
+        if not self.drag:
+            self._hover(event)
+            return
+        self.delete("drop")
+        key = self._at(event)
+        if (key and key != self.drag[0] and self.action("draggable", key)
+                and abs(event.y - self.drag[1]) > 5):
+            index = int(self.canvasy(event.y) // self.ROW)
+            y = self.ROW * (index + (self.canvasy(event.y) % self.ROW >= self.ROW / 2))
+            self.create_line(24, y, self.winfo_width() - 22, y, width=3, fill=self.theme.color(BLUE), tags="drop")
+            self.configure(cursor="hand2")
 
     def _release(self, event):
+        drag, self.drag = self.drag, None
+        if drag and self.find_withtag("drop"):
+            self.delete("drop")
+            self.configure(cursor="")
+            target = self._at(event)
+            if target and 0 <= event.y < self.winfo_height():
+                self.action("move", (drag[0], target, self.canvasy(event.y) % self.ROW >= self.ROW / 2))
+            return
         pressed, self.pressed = self.pressed, None
         if not pressed:
             return
@@ -797,7 +827,7 @@ class TaskList(tk.Canvas):
             pressed = self.pressed and self.pressed[0] == key
             button_bg = "#BDD9FF" if pressed else "#D9E9FD" if key == self.hover_icon else "#F0F3F7"
             state = (w, record, selected, key == self.hover, focused and key == self.cursor_id,
-                     action, self.theme.color(button_bg))
+                     action, self.theme.color(button_bg), self.activity.get(key))
             if self.painted.get(index) != state:
                 self.delete(f"row{index}")
                 self._draw(index, *state)
@@ -816,7 +846,7 @@ class TaskList(tk.Canvas):
             self.itemconfigure(tag + "amount", text=f"{percent:.0f}%")
             return
 
-    def _draw(self, index, w, row, selected, hovered, focused, action, button_bg):
+    def _draw(self, index, w, row, selected, hovered, focused, action, button_bg, activity):
         c = self.theme.color
         y = self.ROW * index
         tag = f"row{index}"
@@ -833,6 +863,8 @@ class TaskList(tk.Canvas):
             title = Path(row.output_path).name
         meta = [self.type_label(row.source_type), row.source_host, self.size_label(row.bytes_done) if row.bytes_done else ""]
         subtitle = "  ·  ".join(item for item in meta if item)
+        if activity and activity[2]:
+            subtitle = activity[2]
         self.create_text(84, y + 29, text=ellipsis(title, self.title_font, x - 110), font=self.title_font,
                          anchor="w", fill=c(INK), tags=tag)
         self.create_text(84, y + 53, text=ellipsis(subtitle, self.small_font, x - 110), font=self.small_font,
@@ -841,7 +873,8 @@ class TaskList(tk.Canvas):
             "completed": "#188254", "failed": "#CE3742", "paused": "#A46008", "subtitle_pending": "#A46008",
             "downloading": BLUE, "preparing": BLUE,
         }.get(row.status, MUTED)
-        status = self.status_label(row)
+        status = activity[0] if activity else self.status_label(row)
+        status = ellipsis(status, self.small_font, max(35, right - x - 46))
         self.create_text(x, y + 30, text=status, font=self.small_font, fill=c(color), anchor="w", tags=tag)
         terminal = row.status in {"completed", "skipped"}
         if terminal:
@@ -850,6 +883,8 @@ class TaskList(tk.Canvas):
         else:
             active = row.status == "downloading" and self.live[0] == row.record_id
             percent = self.live[1] if active else min(100, max(0, row.progress))
+            if activity:
+                percent = activity[1]
             self.create_text(right, y + 30, text=f"{percent:.0f}%", font=self.small_font, anchor="e",
                              fill=c(MUTED), tags=(tag, tag + "amount"))
             self.create_line(x + 2, y + 54, right, y + 54, width=5, fill=c("#E4E8ED"), capstyle="round", tags=tag)
