@@ -1,8 +1,24 @@
 """Use one Tcl interpreter per pytest session and isolate each test's local task journal."""
 
+import faulthandler
+import os
+import sys
 import tkinter as tk
 
 import pytest
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item):
+    """An unattended native modal can block Tcl indefinitely, even through Python timers."""
+    watchdog = sys.platform == "darwin" and os.getenv("GITHUB_ACTIONS") == "true"
+    if watchdog:
+        faulthandler.dump_traceback_later(60, exit=True, file=sys.__stderr__)
+    try:
+        yield
+    finally:
+        if watchdog:
+            faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.fixture(scope="session")
@@ -22,8 +38,13 @@ def _desktop_window(tmp_path_factory):
 
 
 @pytest.fixture
-def desktop_ui(_desktop_window, tmp_path):
+def desktop_ui(_desktop_window, tmp_path, monkeypatch):
     import m3u8_desktop_app
+
+    def unexpected_menu(*args, **kwargs):
+        raise AssertionError("Native context menus must be intercepted by the test")
+
+    monkeypatch.setattr(tk.Menu, "tk_popup", unexpected_menu)
 
     app = _desktop_window
     app.inspector.close()

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import sys
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -125,7 +126,9 @@ def test_task_action_requires_release_on_same_button_without_modifiers(window):
     with patch.object(app, "_retry_history") as retry, patch.object(app, "_open_history_output") as folder:
         tree.event_generate("<Button-1>", x=x, y=8)
         tree.event_generate("<ButtonRelease-1>", x=x, y=8)
-        tree.event_generate("<Control-Button-1>", x=x, y=tree.ROW + 41)
+        # On macOS Control-click opens the native context menu instead of extending selection.
+        extend = "<Command-Button-1>" if sys.platform == "darwin" else "<Control-Button-1>"
+        tree.event_generate(extend, x=x, y=tree.ROW + 41)
         tree.event_generate("<ButtonRelease-1>", x=x, y=tree.ROW + 41)
         assert tree.selection() == ("0", "1")
         tree.event_generate("<Shift-Button-1>", x=x, y=2 * tree.ROW + 41)
