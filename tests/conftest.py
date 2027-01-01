@@ -9,8 +9,22 @@ import pytest
 def _desktop_window(tmp_path_factory):
     import m3u8_desktop_app
 
+    class TestWindow(m3u8_desktop_app.UniversalVideoDownloaderApp):
+        def update(self):
+            # Aqua's indeterminate progress animation can keep update() busy forever.
+            # Pump a bounded slice of the production event loop, including real timers.
+            if any(view._progress_busy for view in self.__dict__.get("_projects", ())):
+                wake = self.after(10, self.quit)
+                try:
+                    self.mainloop()
+                finally:
+                    self.after_cancel(wake)
+                self.update_idletasks()
+            else:
+                super().update()
+
     try:
-        app = m3u8_desktop_app.UniversalVideoDownloaderApp(data_dir=tmp_path_factory.mktemp("desktop-ui"))
+        app = TestWindow(data_dir=tmp_path_factory.mktemp("desktop-ui"))
     except tk.TclError as exc:
         if "display" in str(exc).lower():
             pytest.skip("Native UI tests require a display")
@@ -25,11 +39,22 @@ def _desktop_window(tmp_path_factory):
 def desktop_ui(_desktop_window, tmp_path):
     import m3u8_desktop_app
 
+    def unexpected_menu(*args, **kwargs):
+        raise AssertionError("Native context menus must be intercepted by the test")
+
     app = _desktop_window
     app.inspector.close()
     app._clear_schedule()
     app.preferences_path = tmp_path / "desktop_preferences.json"
     app.settings = m3u8_desktop_app.DesktopPreferences(notify=False)
+    app.dispatcher = m3u8_desktop_app.TaskScheduler(app.settings.simultaneous)
+    app.limit_selector.set(str(app.settings.simultaneous))
+    app._transfers = {}
+    app._foreground = None
+    app._submit_to = None
+    app._submit_token = None
+    app._group_count = 0
+    app._refresh_activity()
     if app.theme.dark:
         app.theme.set_dark(False)
     app.is_downloading = False
@@ -79,6 +104,10 @@ def desktop_ui(_desktop_window, tmp_path):
     callback_errors = []
     app.report_callback_exception = lambda *args: callback_errors.append(args)
     app.output_dir_var.set(str(tmp_path / "output"))
-    yield app
-    app.update()
+    # Don't depend on the test's monkeypatch fixture: fake timers must be restored before update().
+    with pytest.MonkeyPatch.context() as menus:
+        menus.setattr(tk.Menu, "tk_popup", unexpected_menu)
+        yield app
+        app.update()
     assert not callback_errors
+    assert app._events_timer in app.tk.call("after", "info"), "Download event polling was lost"

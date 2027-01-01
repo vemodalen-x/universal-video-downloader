@@ -313,8 +313,7 @@ def test_two_live_transfers_and_independent_pause(project, close):
         prepare(a, base + "/a.mp4", "a.mp4")
         a.start_button.invoke()
         wait(a, lambda: a.current_bytes_done == half)
-        a.new_button.invoke()
-        b = a._projects[-1]
+        b = a._open_project()
         assert b is not a
         prepare(b, base + "/b.mp4", "b.mp4")
         b.start_button.invoke()

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import sys
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -125,7 +126,9 @@ def test_task_action_requires_release_on_same_button_without_modifiers(window):
     with patch.object(app, "_retry_history") as retry, patch.object(app, "_open_history_output") as folder:
         tree.event_generate("<Button-1>", x=x, y=8)
         tree.event_generate("<ButtonRelease-1>", x=x, y=8)
-        tree.event_generate("<Control-Button-1>", x=x, y=tree.ROW + 41)
+        # On macOS Control-click opens the native context menu instead of extending selection.
+        extend = "<Command-Button-1>" if sys.platform == "darwin" else "<Control-Button-1>"
+        tree.event_generate(extend, x=x, y=tree.ROW + 41)
         tree.event_generate("<ButtonRelease-1>", x=x, y=tree.ROW + 41)
         assert tree.selection() == ("0", "1")
         tree.event_generate("<Shift-Button-1>", x=x, y=2 * tree.ROW + 41)
@@ -217,7 +220,8 @@ def test_recent_queue_includes_only_recovery_selection_in_execution_order(window
     try:
         app.batch_button.invoke()
         assert app.history_tree.ids == ["3", "1"]
-        app.update()
+        # This synthetic queue has no worker to end the indeterminate progress animation.
+        app.update_idletasks()
         assert app.batch_button.winfo_ismapped()
         assert app.batch_button.winfo_rootx() + app.batch_button.winfo_width() <= app.filter_button.winfo_rootx()
         app.nav["全部状态"][0].invoke()
@@ -394,7 +398,7 @@ def test_delete_protects_active_recovery_and_catches_state_change(window):
     other = TaskStore(app.history_store.path)
     with patch("m3u8_desktop_app.threading.Thread"):
         app._start_history_queue(records[:1])
-    app.update()
+    app.update_idletasks()
     tree = app.history_tree
     try:
         with patch.object(app.history_context_menu, "tk_popup"), patch(
@@ -592,6 +596,7 @@ def test_results_and_actions_fit_desktop_window(window, size):
 
 
 def test_defer_paused_file_then_resume_from_range_after_next_download(window):
+    window._apply_preferences(replace(window.settings, simultaneous=1))
     app = window
     half = 512 * 1024
     payload = b"a" * half + b"b" * half

@@ -2005,6 +2005,9 @@ def test_unfinished_history_filter(status, expected):
 
 def test_progress_interpolation_is_bounded_and_terminal_cancels_timer(desktop_ui, monkeypatch):
     app = desktop_ui
+    # Force a real download poll to fall due while this test is using a fake animation clock.
+    app.after_cancel(app._events_timer)
+    app._events_timer = app.after(0, app._poll_download_events)
     callbacks = {}
     monkeypatch.setattr(app, "after", lambda _ms, callback: callbacks.setdefault("pending", callback) and "timer")
     monkeypatch.setattr(app, "after_cancel", lambda _id: callbacks.pop("pending", None))
@@ -2088,6 +2091,7 @@ def _finish_recovery(app):
 @pytest.mark.parametrize("action", ["selected", "filtered"])
 def test_restart_recovery_from_history_respects_order_settings_and_scope(desktop_ui, tmp_path, monkeypatch, action):
     app = desktop_ui
+    app._apply_preferences(replace(app.settings, simultaneous=1))
     _render_demo_candidates(app, 4)
     candidates = app.candidates.copy()
     prefs = DownloadPreferences("720p", ("en",), True, "vtt")

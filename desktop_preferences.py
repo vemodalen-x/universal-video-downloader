@@ -35,11 +35,15 @@ class DesktopPreferences:
     dark: bool = False
     reduce_motion: bool = False
     notify: bool = True
+    simultaneous: int = 3
 
 
 def _allowed_fields(values: dict) -> dict:
     """Whitelist both keys and scalar types in both directions. @codex-comment"""
     clean = {}
+    simultaneous = values.get("simultaneous")
+    if type(simultaneous) is int and 1 <= simultaneous <= 6:
+        clean["simultaneous"] = simultaneous
     rate = values.get("bandwidth_kib")
     if type(rate) is int and 0 <= rate <= _MAX_RATE:
         clean["bandwidth_kib"] = rate
@@ -174,7 +178,11 @@ class _PreferencesSheet(tk.Toplevel):
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(0, minsize=110)
         panel.columnconfigure(1, minsize=336, weight=1)
-        self._download_controls(panel, settings, busy)
+        downloads = ttk.Frame(panel, style="Surface.TFrame")
+        downloads.grid(row=0, columnspan=2, sticky="ew")
+        downloads.columnconfigure(0, minsize=110)
+        downloads.columnconfigure(1, weight=1)
+        self._download_controls(downloads, settings, busy)
         ttk.Separator(panel).grid(row=5, columnspan=2, sticky="ew", pady=16)
         ttk.Label(panel, text="界面与提醒", style="Section.TLabel").grid(row=6, columnspan=2, sticky="w")
         switches = ttk.Frame(panel, style="Surface.TFrame")
@@ -218,7 +226,7 @@ class _PreferencesSheet(tk.Toplevel):
         """Lock transfer settings while work is in progress, not display preferences. @codex-comment"""
         ttk.Label(panel, text="下载策略", style="Section.TLabel").grid(row=0, sticky="w")
         if busy:
-            ttk.Label(panel, text="任务结束后可修改下载策略", style="Muted.TLabel").grid(row=0, column=1, sticky="e")
+            ttk.Label(panel, text="下载中可调整同时下载数", style="Muted.TLabel").grid(row=0, column=1, sticky="e")
         for row, title in ((1, "下载限速"), (3, "下载顺序"), (4, "文件归档")):
             ttk.Label(panel, text=title, style="Body.TLabel").grid(row=row, sticky="w", pady=(10, 0))
         speed = ttk.Frame(panel, style="Surface.TFrame")
@@ -228,7 +236,7 @@ class _PreferencesSheet(tk.Toplevel):
         self.rate.grid(row=0, column=0)
         self.rate.bind("<Return>", lambda _event: self._apply())
         ttk.Label(speed, text="KiB/s", style="Body.TLabel").grid(row=0, column=1, padx=10)
-        ttk.Label(panel, text="0 表示不限速，百度网盘不适用", style="Muted.TLabel").grid(
+        ttk.Label(panel, text="直链与 HLS 共享，0 表示不限速", style="Muted.TLabel").grid(
             row=2, column=1, sticky="w", pady=(4, 0))
         self.order = ttk.Combobox(panel, values=tuple(_ORDERS.values()), state="readonly")
         self.archive = ttk.Combobox(panel, values=tuple(_ARCHIVES.values()), state="readonly")
@@ -236,6 +244,10 @@ class _PreferencesSheet(tk.Toplevel):
         self.archive.set(_ARCHIVES[settings.archive])
         self.order.grid(row=3, column=1, sticky="ew", pady=(10, 0))
         self.archive.grid(row=4, column=1, sticky="ew", pady=(10, 0))
+        ttk.Label(panel, text="同时下载", style="Body.TLabel").grid(row=5, sticky="w", pady=(10, 0))
+        self.simultaneous = ttk.Combobox(panel, values=tuple(f"{n} 个文件" for n in range(1, 7)), state="readonly")
+        self.simultaneous.current(settings.simultaneous - 1)
+        self.simultaneous.grid(row=5, column=1, sticky="ew", pady=(10, 0))
         if busy:
             for control in (self.rate, self.order, self.archive):
                 control.state(["disabled"])
@@ -251,6 +263,7 @@ class _PreferencesSheet(tk.Toplevel):
             bandwidth_kib=int(raw), order=tuple(_ORDERS)[self.order.current()],
             archive=tuple(_ARCHIVES)[self.archive.current()], dark=self.dark.get(),
             reduce_motion=self.reduce_motion.get(), notify=self.notify.get(),
+            simultaneous=self.simultaneous.current() + 1,
         )
         try:
             self._on_apply(settings)

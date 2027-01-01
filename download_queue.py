@@ -223,6 +223,7 @@ class RecoveryResolver:
         self.discover = discover
         self.codes = codes
         self.completed = completed
+        self._lock = threading.Lock()
         self.source = ""
         self.candidates: list[VideoCandidate] = []
         self.by_key: dict[str, list[int]] = {}
@@ -250,6 +251,11 @@ class RecoveryResolver:
                 self.source = ""
 
     def resolve(self, record: DownloadRecord) -> WorkItem:
+        # Only the single-source discovery cache is shared; transfers run outside this lock.
+        with self._lock:
+            return self._resolve_record(record)
+
+    def _resolve_record(self, record: DownloadRecord) -> WorkItem:
         if not record.output_path:
             raise RecoveryIssue("missing_path", "没有保存位置，请重新选择目录。")
         output = Path(record.output_path).expanduser()
