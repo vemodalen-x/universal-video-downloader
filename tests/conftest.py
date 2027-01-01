@@ -9,8 +9,22 @@ import pytest
 def _desktop_window(tmp_path_factory):
     import m3u8_desktop_app
 
+    class TestWindow(m3u8_desktop_app.UniversalVideoDownloaderApp):
+        def update(self):
+            # Aqua's indeterminate progress animation can keep update() busy forever.
+            # Pump a bounded slice of the production event loop, including real timers.
+            if any(view._progress_busy for view in self.__dict__.get("_projects", ())):
+                wake = self.after(10, self.quit)
+                try:
+                    self.mainloop()
+                finally:
+                    self.after_cancel(wake)
+                self.update_idletasks()
+            else:
+                super().update()
+
     try:
-        app = m3u8_desktop_app.UniversalVideoDownloaderApp(data_dir=tmp_path_factory.mktemp("desktop-ui"))
+        app = TestWindow(data_dir=tmp_path_factory.mktemp("desktop-ui"))
     except tk.TclError as exc:
         if "display" in str(exc).lower():
             pytest.skip("Native UI tests require a display")
@@ -22,13 +36,11 @@ def _desktop_window(tmp_path_factory):
 
 
 @pytest.fixture
-def desktop_ui(_desktop_window, tmp_path, monkeypatch):
+def desktop_ui(_desktop_window, tmp_path):
     import m3u8_desktop_app
 
     def unexpected_menu(*args, **kwargs):
         raise AssertionError("Native context menus must be intercepted by the test")
-
-    monkeypatch.setattr(tk.Menu, "tk_popup", unexpected_menu)
 
     app = _desktop_window
     app.inspector.close()
@@ -92,6 +104,10 @@ def desktop_ui(_desktop_window, tmp_path, monkeypatch):
     callback_errors = []
     app.report_callback_exception = lambda *args: callback_errors.append(args)
     app.output_dir_var.set(str(tmp_path / "output"))
-    yield app
-    app.update()
+    # Don't depend on the test's monkeypatch fixture: fake timers must be restored before update().
+    with pytest.MonkeyPatch.context() as menus:
+        menus.setattr(tk.Menu, "tk_popup", unexpected_menu)
+        yield app
+        app.update()
     assert not callback_errors
+    assert app._events_timer in app.tk.call("after", "info"), "Download event polling was lost"

@@ -398,7 +398,7 @@ def test_delete_protects_active_recovery_and_catches_state_change(window):
     other = TaskStore(app.history_store.path)
     with patch("m3u8_desktop_app.threading.Thread"):
         app._start_history_queue(records[:1])
-    app.update()
+    app.update_idletasks()
     tree = app.history_tree
     try:
         with patch.object(app.history_context_menu, "tk_popup"), patch(

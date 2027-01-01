@@ -2005,6 +2005,9 @@ def test_unfinished_history_filter(status, expected):
 
 def test_progress_interpolation_is_bounded_and_terminal_cancels_timer(desktop_ui, monkeypatch):
     app = desktop_ui
+    # Force a real download poll to fall due while this test is using a fake animation clock.
+    app.after_cancel(app._events_timer)
+    app._events_timer = app.after(0, app._poll_download_events)
     callbacks = {}
     monkeypatch.setattr(app, "after", lambda _ms, callback: callbacks.setdefault("pending", callback) and "timer")
     monkeypatch.setattr(app, "after_cancel", lambda _id: callbacks.pop("pending", None))
