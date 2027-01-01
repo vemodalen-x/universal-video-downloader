@@ -32,7 +32,7 @@ def task_guidance(record: DownloadRecord) -> str:
         return "可检查文件大小、容器和媒体轨道。"
     if code in {"access_denied", "no_match", "missing_source", "expired_url", "source_expired"}:
         return "重新打开原页面确认可播放，再更新链接。原有缓存会保留。"
-    if code in {"disk_full", "no_space", "permission_denied", "missing_path", "output_unwritable"}:
+    if code in {"disk_full", "drive_missing", "no_space", "permission_denied", "missing_path", "output_unwritable"}:
         return "检查可用空间、磁盘连接和目录写入权限。"
     if code in {"conflict", "output_conflict", "media_integrity", "changed_video"}:
         return "检查保存目录中的原文件。必要时更换文件名后重新下载。"
@@ -111,7 +111,8 @@ class ProjectClaims:
     # and <stem>.partial.ts. Recovery may not know all language codes until discovery.
     _templated = {"hls", "youtube", "ytdlp"}
 
-    def __init__(self, records: list[DownloadRecord]):
+    def __init__(self, records: list[DownloadRecord], *, resolved=False):
+        self._resolved = resolved
         self.ids = {r.record_id for r in records}
         self.media = {r.media_key for r in records if r.media_key}
         self.paths: set[Path] = set()
@@ -120,7 +121,7 @@ class ProjectClaims:
         self.prefixes: set[Path] = set()
         for row in records:
             if row.output_path:
-                path = self._target(Path(row.output_path))
+                path = Path(row.output_path) if resolved else self._target(Path(row.output_path))
                 if row.source_type in self._templated and path.name:
                     self.templates.add(path.with_suffix(""))
                 self.paths.add(path)
@@ -138,7 +139,7 @@ class ProjectClaims:
     def _target(path: Path) -> Path:
         try:
             return path.expanduser().resolve()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return path.absolute()
 
     def conflicts(self, media_key: str, output: Path, source_type: str, record_id: str = "") -> bool:
@@ -146,7 +147,7 @@ class ProjectClaims:
             return False
         if record_id in self.ids or media_key and media_key in self.media:
             return True
-        path = self._target(output)
+        path = output if self._resolved else self._target(output)
         if path in self.paths or path in self.parents or not self.paths.isdisjoint(path.parents):
             return True
         if source_type in self._templated and path.name:
@@ -190,6 +191,7 @@ def _plan_output_paths(
     """Reserve unique file paths while mapping provider-managed directory jobs to their root. @codex-comment"""
 
     reserved: set[Path] = set()
+    next_suffix: dict[Path, int] = {}
     result: list[tuple[VideoCandidate, Path]] = []
     for candidate in candidates:
         if candidate.source_type == "baidupan":
@@ -203,11 +205,14 @@ def _plan_output_paths(
             file_name += _default_suffix_for_candidate(candidate)
         path = output_dir / file_name
         if (avoid_existing and path.exists()) or path in reserved:
-            for index in range(1, 1000):
+            for index in range(next_suffix.get(path, 1), len(reserved) + 1001):
                 alternative = path.with_name(f"{path.stem} ({index}){path.suffix}")
                 if (not avoid_existing or not alternative.exists()) and alternative not in reserved:
+                    next_suffix[path] = index + 1
                     path = alternative
                     break
+            else:
+                raise ValueError("同名文件过多，请更换目录。")
         reserved.add(path)
         result.append((candidate, path))
     return result

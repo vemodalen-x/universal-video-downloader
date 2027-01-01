@@ -250,6 +250,8 @@ class DownloadRecord:
     pending_subtitles: tuple[str, ...] = ()
     concurrency: int = 8
     keep_cache: bool = True
+    queue_rank: int = 0
+    manual_hold: bool = False
 
     @classmethod
     def from_dict(cls, payload: dict) -> "DownloadRecord":
@@ -286,6 +288,8 @@ class DownloadRecord:
             ).subtitle_languages,
             concurrency=max(1, min(32, int(payload.get("concurrency") or 8))),
             keep_cache=payload.get("keep_cache") is not False,
+            queue_rank=max(0, int(payload.get("queue_rank") or 0)),
+            manual_hold=payload.get("manual_hold") is True,
         )
 
 
@@ -2347,6 +2351,8 @@ def classify_error(error: object) -> UserFacingError:
         return UserFacingError("missing_ffmpeg", "缺少音视频合并组件", "当前任务需要 ffmpeg 才能生成完整文件。", "安装 ffmpeg 并加入 PATH 后重试。", False, detail)
     if isinstance(error, PermissionError) or "permission denied" in lowered:
         return UserFacingError("permission_denied", "无法写入文件", "保存目录没有写入权限，或文件正在被占用。", "更换保存目录，或关闭正在使用该文件的程序。", False, detail)
+    if "目标磁盘未连接" in detail:
+        return UserFacingError("drive_missing", "目标磁盘未连接", "设备未就绪。", "请重新连接原磁盘后继续。", False, detail)
     if "no space left" in lowered or "磁盘空间" in detail:
         return UserFacingError("disk_full", "磁盘空间不足", "目标磁盘没有足够空间。", "释放空间或更换保存目录后继续任务。", False, detail)
     if isinstance(error, PlaylistParseError) or "m3u8" in lowered and "解析" in detail:

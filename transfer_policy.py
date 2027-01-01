@@ -75,7 +75,7 @@ def plan_queue(
     queue: list[tuple[VideoCandidate, Path]], *, order: str = "source", archive: str = "none"
 ) -> list[tuple[VideoCandidate, Path]]:
     """Plan fresh work before duplicate filtering; leave provider-managed Baidu slots intact. @codex-comment"""
-    if order not in {"source", "title", "shortest"} or archive not in {"none", "host", "date"}:
+    if order not in {"source", "title", "shortest"} or archive not in {"none", "host", "date", "host_date", "type"}:
         raise ValueError("无效的队列顺序或归档方式。")
     if order == "source" and archive == "none":
         return list(queue)
@@ -87,9 +87,19 @@ def plan_queue(
         planned.sort(key=lambda item: item[0].duration if item[0].duration > 0 else float("inf"))
 
     if archive != "none":
-        day = date.today().isoformat() if archive == "date" else None
+        day = date.today().isoformat()
+
+        def folder(candidate):
+            if archive == "date":
+                return day
+            if archive == "type":
+                return {"hls": "HLS", "direct": "HTTP", "pikpak": "PikPak", "youtube": "YouTube",
+                        "ytdlp": "yt-dlp"}.get(candidate.source_type, "Other")
+            host = _host_folder(candidate)
+            return f"{day}_{host}" if archive == "host_date" else host
+
         checked: set[Path] = set()
-        planned = [(candidate, _archive_path(path, day or _host_folder(candidate), checked))
+        planned = [(candidate, _archive_path(path, folder(candidate), checked))
                    for candidate, path in planned]
 
     if len(planned) == len(queue):

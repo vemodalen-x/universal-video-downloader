@@ -157,6 +157,15 @@ class TaskStore:
             db.executemany("DELETE FROM tasks WHERE id=?", ((key,) for key in selected))
             return [r for r in rows if r.record_id not in selected]
 
+    def restore_records(self, records: Iterable[DownloadRecord]) -> list[DownloadRecord]:
+        """Only restore missing journal rows; never replace a newer task or start a transfer."""
+        restored = self.project(list(records))
+        with self._deletion() as db:
+            if any(db.execute("SELECT 1 FROM tasks WHERE id=?", (row.record_id,)).fetchone() for row in restored):
+                raise OSError("已有同一任务的新记录，未覆盖。")
+            self._write(db, restored)
+            return self._read(db)
+
     def interrupted(self) -> list[DownloadRecord]:
         return self.project(self.load())
 

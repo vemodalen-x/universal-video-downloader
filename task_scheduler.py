@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import threading
+import time
 from typing import Callable
 
 from desktop_services import ProjectClaims
@@ -26,6 +27,7 @@ class Transfer:
     job: object | None = None
     held: bool = False
     state: str = "waiting"
+    claim: DownloadRecord = field(init=False)
 
     @property
     def key(self):
@@ -41,21 +43,60 @@ class Transfer:
 class TaskScheduler:
     """Global FIFO admission; a batch coordinator waits instead of parking a thread per file."""
 
-    def __init__(self, limit=3):
+    def __init__(self, limit=3, per_source=0):
         self._changed = threading.Condition()
         self._pending: list[Transfer] = []
         self._active: set[Transfer] = set()
         self._exports: set[Transfer] = set()
         self._suspended = False
         self.budget = BandwidthBudget()
-        self.resize(limit)
+        self._pressure: dict[str, tuple[int, float]] = {}
+        self.resize(limit, per_source)
 
-    def resize(self, limit: int):
+    def resize(self, limit: int, per_source: int | None = None):
         if type(limit) is not int or not 1 <= limit <= MAX_DOWNLOADS:
             raise ValueError("Invalid concurrent download limit")
+        if per_source is not None and (type(per_source) is not int or not 0 <= per_source <= MAX_DOWNLOADS):
+            raise ValueError("Invalid source limit")
         with self._changed:
             self.limit = limit
+            if per_source is not None:
+                self.per_source = per_source
             self._changed.notify_all()
+
+    def feedback(self, task: Transfer, code: str):
+        """Reduce only future admissions on the affected host. Never preempt its active jobs."""
+        host = task.record.source_host
+        if not host:
+            return
+        with self._changed:
+            now = time.monotonic()
+            maximum = min(self.limit, self.per_source or self.limit)
+            ceiling = self.source_limit(host)
+            until = self._pressure.get(host, (maximum, 0))[1]
+            if code in {"rate_limited", "server_error", "network_timeout", "network_unreachable"}:
+                ceiling = 1 if code == "rate_limited" else max(1, ceiling // 2)
+                self._pressure[host] = (ceiling, now + 10)
+                if len(self._pressure) > 256:
+                    del self._pressure[min(self._pressure, key=lambda h: self._pressure[h][1])]
+            elif code == "completed" and host in self._pressure and now >= until:
+                if ceiling + 1 >= maximum:
+                    del self._pressure[host]
+                else:
+                    self._pressure[host] = (ceiling + 1, now + 2)
+            else:
+                return
+            self._changed.notify_all()
+
+    def source_limit(self, host: str) -> int:
+        with self._changed:
+            limit = min(self.limit, self.per_source or self.limit)
+            if host in self._pressure:
+                cap, until = self._pressure[host]
+                if time.monotonic() < until + 60:
+                    return min(limit, cap)
+                del self._pressure[host]
+            return limit
 
     def snapshot(self):
         with self._changed:
@@ -103,11 +144,14 @@ class TaskScheduler:
     def _next(self) -> Transfer | None:
         if self._suspended or not self._pending or len(self._active) >= self.limit:
             return None
-        claims = ProjectClaims([t.record for t in self._active | self._exports])
+        claims = ProjectClaims([t.claim for t in self._active | self._exports], resolved=True)
+        counts = Counter(t.record.source_host for t in self._active)
         connector_busy = any(t.record.source_type == "baidupan" for t in self._active)
         for task in self._pending:
-            row = task.record
+            row = task.claim
             if task.held or task.cancel.is_set() or connector_busy and row.source_type == "baidupan":
+                continue
+            if row.source_host and counts[row.source_host] >= self.source_limit(row.source_host):
                 continue
             if not claims.conflicts(row.media_key, Path(row.output_path), row.source_type, task.key):
                 return task
@@ -119,6 +163,27 @@ class TaskScheduler:
         """Block the batch coordinator until all its running jobs acknowledge completion."""
         remaining = set(tasks)
         totals = Counter(completed=0, failed=0)
+        # Canonicalize once per batch off the GUI thread, never while holding the shared lock.
+        parents: dict[Path, Path] = {}
+        for task in tasks:
+            row = task.record
+            task.claim = row
+            if row.output_path and not stop.is_set() and not task.cancel.is_set():
+                try:
+                    path = Path(row.output_path).expanduser()
+                    # Most fresh downloads share a folder. Existing files can themselves be links.
+                    if path.name not in {"", ".."} and not path.exists() and not path.is_symlink():
+                        if path.parent not in parents:
+                            parents[path.parent] = ProjectClaims._target(path.parent)
+                        target = parents[path.parent] / path.name
+                    else:
+                        target = ProjectClaims._target(path)
+                    task.claim = replace(row, output_path=str(target))
+                except (ValueError, RuntimeError, OSError) as exc:
+                    remaining.remove(task)
+                    task.state = "failed"
+                    totals["failed"] += 1
+                    failed(task, exc)
 
         def finish(task, state):
             with self._changed:
@@ -141,7 +206,12 @@ class TaskScheduler:
                     if on_cancel:
                         on_cancel(task)
                 else:
+                    row = task.record
+                    if row.output_path and ProjectClaims._target(Path(row.output_path)) != Path(task.claim.output_path):
+                        raise OSError("等待时保存位置已变化，请检查目标路径。")
                     state = execute(task)
+                    if state == "completed":
+                        self.feedback(task, state)
             except Exception as exc:
                 failed(task, exc)
             finally:
@@ -149,7 +219,7 @@ class TaskScheduler:
 
         with ThreadPoolExecutor(max_workers=MAX_DOWNLOADS, thread_name_prefix="media") as workers:
             with self._changed:
-                self._pending.extend(tasks)
+                self._pending.extend(task for task in tasks if task in remaining)
                 self._changed.notify_all()
                 while remaining:
                     cancelled = {t for t in remaining if t.state == "waiting" and

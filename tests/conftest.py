@@ -43,6 +43,10 @@ def desktop_ui(_desktop_window, tmp_path):
         raise AssertionError("Native context menus must be intercepted by the test")
 
     app = _desktop_window
+    app._clear_tray()
+    app._dismiss_browser()
+    app._deleted_rows = None
+    app.undo_button.grid_remove()
     app.inspector.close()
     app._clear_schedule()
     app.preferences_path = tmp_path / "desktop_preferences.json"

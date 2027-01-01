@@ -12,6 +12,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import partial
+from math import ceil
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 from tkinter.scrolledtext import ScrolledText
@@ -19,13 +20,15 @@ import tkinter as tk
 from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
-from browser_companion import BrowserCandidate, BrowserCompanionError, BrowserInbox
+from browser_companion import DEFAULT_TTL_SECONDS, BrowserCandidate, BrowserCompanionError, BrowserInbox
 import desktop_preferences
 from download_queue import (
     HISTORY_RETRY_STATES, RecoveryResolver, SerialQueue, WorkItem, recovery_plan,
     _candidate_media_key, _history_retry_candidate_index, _history_retry_source_available, _history_source_url,
 )
 from download_store import TaskStore
+from desktop_tray import TrayIcon
+from task_center import ISSUES, attention, check_storage, same_source, show_plan
 from task_scheduler import TaskScheduler, Transfer
 from desktop_services import (
     ProjectClaims,
@@ -110,6 +113,8 @@ class _LiveTask(Transfer):
     sampled: float = 0
     saved_at: float = 0
     segments: int = 0
+    retry_until: float = 0
+    retry_number: int = 0
 
     def sample(self, payload):
         now = time.monotonic()
@@ -270,7 +275,7 @@ class _DownloadProject:
             self.settings = load_preferences(self.preferences_path)
             self.share_code_store = ShareCodeStore(self.history_store.path.parent / "share_codes")
             self.history_records = self._load_history()
-        self.dispatcher = owner.dispatcher if owner else TaskScheduler(self.settings.simultaneous)
+        self.dispatcher = owner.dispatcher if owner else TaskScheduler(self.settings.simultaneous, self.settings.per_source)
         self._transfers: dict[str, _LiveTask] = {}
         self._foreground: _LiveTask | None = None
         self._center_snapshot = None
@@ -450,6 +455,15 @@ class _DownloadProject:
         self.body.grid(row=0, column=2, sticky="nsew")
         self.body.columnconfigure(0, weight=1)
         self.body.rowconfigure(0, weight=1)
+        self._pending_browser = None
+        self._offer_timer = None
+        self.incoming = ttk.Frame(self.body, padding=(24, 6, 24, 10))
+        self.incoming.columnconfigure(0, weight=1)
+        ttk.Label(self.incoming, text="浏览器发来一个媒体链接", style="Body.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(self.incoming, text="在新项目解析", style="Link.TButton",
+                   command=lambda: self._take_browser(True)).grid(row=0, column=1)
+        ttk.Button(self.incoming, text="忽略", style="Compact.TButton",
+                   command=lambda: self._take_browser(False)).grid(row=0, column=2, padx=(6, 0))
         self.main_notebook = PageStack(self.body, self.reduce_motion_var, self._page_changed)
         self.main_notebook.grid(row=0, column=0, sticky="nsew")
         self.download_tab = ttk.Frame(self.main_notebook, padding=(24, 22, 24, 18))
@@ -681,7 +695,12 @@ class _DownloadProject:
         self.preview_button = ttk.Button(search_row, text="预览", image=self.theme.icon("play", "blue"),
                                          style="Link.TButton", command=self._preview_candidate, state=tk.DISABLED)
         self.preview_button.grid(row=0, column=3, padx=(6, 0))
-        tooltip(self.candidate_search, "按标题、画质、格式、来源或字幕语言筛选")
+        tooltip(self.candidate_search, "标题、画质、来源或字幕；支持 duration:>=5m、height:>=1080、-预告")
+        self.media_filter = ttk.Button(search_row, style="Icon.TButton", image=self.theme.icon("list-filter"),
+                                       command=self._media_filters)
+        self.media_filter.grid(row=0, column=4, padx=(4, 0))
+        tooltip(self.media_filter, "筛选画质、时长和字幕")
+        self.media_menu = tk.Menu(self.media_filter, tearoff=False)
         self.candidate_sort.bind("<<ComboboxSelected>>", lambda _event: self._apply_candidate_filter())
         ttk.Label(candidates_frame, textvariable=self.selection_var, style="Muted.TLabel", width=1).grid(
             row=2, column=0, sticky="ew", pady=(10, 12))
@@ -796,6 +815,10 @@ class _DownloadProject:
                                           command=self._schedule_download, state=tk.DISABLED)
         self.schedule_button.grid(row=0, column=1, padx=(6, 0))
         tooltip(self.schedule_button, "定时开始下载")
+        self.plan_button = ttk.Button(launch, image=self.theme.icon("layers"), style="Icon.TButton",
+                                      command=self._preview_plan, state=tk.DISABLED)
+        self.plan_button.grid(row=0, column=2, padx=(4, 0))
+        tooltip(self.plan_button, "预览下载顺序、保存位置和重复项")
         self.dock = ttk.Frame(self.body, padding=(24, 12, 24, 16))
         self.dock.grid(row=2, column=0, sticky="ew")
         self.dock.columnconfigure(0, weight=1)
@@ -962,8 +985,13 @@ class _DownloadProject:
         self.new_button = ttk.Button(toolbar, text="新建下载", image=self.theme.icon("plus", "white"),
                                      style="Primary.TButton", command=self._focus_url)
         self.new_button.grid(row=0, column=2, sticky="ew")
+        if sys.platform == "win32":
+            self.tray_button = ttk.Button(toolbar, image=self.theme.icon("circle-arrow-down"), style="Icon.TButton",
+                                          command=self._background)
+            self.tray_button.grid(row=0, column=3, padx=(8, 0))
+            tooltip(self.tray_button, "将此项目收起到系统托盘")
         self.transfer_strip = strip = ttk.Frame(toolbar, padding=(0, 12, 0, 0))
-        strip.grid(row=1, column=0, columnspan=3, sticky="ew")
+        strip.grid(row=1, column=0, columnspan=4, sticky="ew")
         strip.columnconfigure(3, weight=1)
         self.running_count = ttk.Button(strip, style="Link.TButton", image=self.theme.icon("circle-arrow-down", "blue"),
                                         command=lambda: self._show_tasks("下载中", reset=True))
@@ -996,6 +1024,9 @@ class _DownloadProject:
         self.filter_button.grid(row=0, column=3, padx=(0, 6))
         tooltip(self.filter_button, "按任务状态筛选")
         self.status_menu = tk.Menu(self.filter_button, tearoff=False)
+        for label in ("需要处理", *ISSUES):
+            self.status_menu.add_command(label=label, command=lambda key=label: self._show_tasks(key, batch=self._batch_view))
+        self.status_menu.add_separator()
         for label in ("全部状态", "排队中", "准备中", "下载中", "已暂停", "已暂缓", "已停止", "已中断", "需重试", "待补字幕", "已完成", "已跳过"):
             self.status_menu.add_command(label=label, command=lambda key=label: self._show_tasks(key, batch=self._batch_view))
         self.history_all_button = ttk.Button(actions, style="Link.TButton", image=self.theme.icon("play", "blue"),
@@ -1004,6 +1035,13 @@ class _DownloadProject:
         self.history_clear_button = ttk.Button(actions, image=self.theme.icon("trash-2"), style="Icon.TButton",
                                                command=self._show_history_clear_menu)
         self.history_clear_button.grid(row=0, column=4)
+        self.undo_button = ttk.Button(actions, text="撤销删除", style="Link.TButton", command=self._undo_history)
+        self.undo_button.grid(row=0, column=5, padx=(5, 0))
+        self.undo_button.grid_remove()
+        self.attention_button = ttk.Button(actions, style="Link.TButton",
+                                           command=lambda: self._show_tasks("需要处理", reset=True))
+        self.attention_button.grid(row=1, column=0, columnspan=6, sticky="w")
+        self.attention_button.grid_remove()
         tooltip(self.history_clear_button, "清理任务记录")
         self.history_clear_menu = tk.Menu(self.history_clear_button, tearoff=False)
         self.history_context_menu = tk.Menu(tab, tearoff=False)
@@ -1021,8 +1059,10 @@ class _DownloadProject:
         self.history_tree.configure(yscrollcommand=scroll.set)
         self.inspector = TaskInspector(listing, self.theme, self.event_buffer, self._preview_local)
         self.history_tree.bind("<Control-i>", self._toggle_details)
+        self.history_tree.bind("<Control-z>", self._undo_history)
         if sys.platform == "darwin":
             self.history_tree.bind("<Command-i>", self._toggle_details)
+            self.history_tree.bind("<Command-z>", self._undo_history)
 
         self.empty = ttk.Frame(listing)
         self.empty_label = ttk.Label(self.empty, style="Empty.TLabel", compound="top", anchor="center")
@@ -1104,6 +1144,7 @@ class _DownloadProject:
                 else:
                     task.ready.resume()
         if changed:
+            self._save_queue_intent()
             _publish_history(self)
 
     def _toggle_all(self):
@@ -1133,7 +1174,29 @@ class _DownloadProject:
 
     def _move_waiting(self, tasks, target=None, after=False):
         if self.dispatcher.prioritize(tasks, target, after=after):
+            self._save_queue_intent()
             _publish_history(self)
+
+    def _save_queue_intent(self):
+        pending, active, _ = self.dispatcher.snapshot()
+        live = sorted(active, key=lambda t: t.index) + list(pending)
+        running = set(active)
+        order = {t.key: (rank, None if t in running else t.held) for rank, t in enumerate(live, 1)}
+        updates = {}
+        for row in self.history_records:
+            if row.record_id in order:
+                rank, held = order[row.record_id]
+                updated = replace(row, queue_rank=rank, manual_hold=row.manual_hold if held is None else held)
+                if row != updated:
+                    updates[row.record_id] = updated
+        if not updates:
+            return
+        try:
+            self.history_store.save_changes(list(updates.values()))
+        except OSError:
+            self._show_notice("warning", "未保存队列顺序", "调整仅在本次运行中生效。")
+            return
+        self.history_records[:] = [updates.get(row.record_id, row) for row in self.history_records]
 
     def _refresh_activity(self):
         pending, active, suspended = self.dispatcher.snapshot()
@@ -1162,10 +1225,15 @@ class _DownloadProject:
                     info.append("剩余 " + _format_eta(task.eta))
             status = ("正在停止" if task.cancel.is_set() else "已暂停" if task.paused
                       else "下载中" if task.ready else "准备中")
+            if task.retry_until > now and not task.cancel.is_set():
+                status = f"重试 {task.retry_number} · {ceil(task.retry_until - now)}s"
             details[task.key] = (status, round(task.percent, 1), "  ·  ".join(info))
+        counts = Counter(task.record.source_host for task in active)
+        limited = {host for host, count in counts.items() if host and count >= self.dispatcher.source_limit(host)}
         for i, task in enumerate(pending, 1):
             status = "已暂停" if task.held or suspended else f"等待中 · {i}"
-            details[task.key] = (status, task.record.progress, "")
+            reason = "等待同来源名额" if not suspended and not task.held and task.record.source_host in limited else ""
+            details[task.key] = (status, task.record.progress, reason)
         snapshot = (details, suspended, len(active), len(pending), _format_size(total))
         if snapshot == self._center_snapshot:
             return
@@ -1326,6 +1394,7 @@ class _DownloadProject:
     def _sync_input_controls(self) -> None:
         busy = self.is_analyzing or self.is_downloading
         self.candidate_search.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        self.media_filter.configure(state=tk.DISABLED if busy else tk.NORMAL)
         self.candidate_sort.configure(state=tk.DISABLED if busy else "readonly")
         self._sync_queue_retry()
         self.candidate_tree.configure(selectmode="none" if busy else "extended")
@@ -1339,6 +1408,7 @@ class _DownloadProject:
         if busy:
             self.start_button.configure(state=tk.DISABLED)
             self.schedule_button.configure(state=tk.DISABLED)
+            self.plan_button.configure(state=tk.DISABLED)
             self.preview_button.configure(state=tk.DISABLED)
             for control in (self.quality_combo, self.subtitle_combo, self.subtitle_format_combo, self.auto_subtitle_check, self.embed_subtitle_check):
                 control.configure(state=tk.DISABLED)
@@ -1544,6 +1614,23 @@ class _DownloadProject:
         if minutes and self.candidates is source and self.candidate_tree.selection() == selected:
             self._start_download(delay_seconds=minutes * 60)
 
+    def _planner(self, retry=False):
+        directory = Path(self.output_dir_var.get()).expanduser()
+        name = self.file_name_var.get()
+        prefs = DesktopPreferences() if retry else self.__dict__.get("settings", DesktopPreferences())
+
+        def plan(candidates):
+            queue = _plan_output_paths(candidates, directory, name, avoid_existing=False)
+            return plan_queue(queue, order=prefs.order, archive=prefs.archive)
+
+        return plan
+
+    def _preview_plan(self):
+        if self.is_downloading or self.is_analyzing or not self.output_dir_var.get().strip():
+            return
+        return show_plan(self, self._planner(), self._selected_candidates(), list(self.history_records),
+                         self._reserved_ids(others_only=True))
+
     def _start_download(self, *, retry_unfinished: bool = False, retry_id: str = "", delay_seconds: int = 0) -> None:
         """Persist all selected files before dispatching or appending a batch. @codex-comment"""
 
@@ -1569,20 +1656,13 @@ class _DownloadProject:
             self._show_notice("warning", "请选择保存目录", "保存目录不能为空。")
             self.output_dir_entry.focus_set()
             return
-        output_dir = Path(self.output_dir_var.get()).expanduser()
-        queue = [(candidate, path) for candidate, path, _record_id in retry_entries] if retry_unfinished else _plan_output_paths(
-            candidates,
-            output_dir,
-            self.file_name_var.get(),
-            avoid_existing=False,
-        )
-        settings = self.__dict__.get("settings", DesktopPreferences())
-        if not retry_unfinished and not retry_id and (settings.order != "source" or settings.archive != "none"):
-            try:
-                queue = plan_queue(queue, order=settings.order, archive=settings.archive)
-            except (ValueError, OSError, RuntimeError):
-                self._show_notice("warning", "无法安排保存位置", "请检查保存目录或关闭自动归档后重试。")
-                return
+        try:
+            output_dir = Path(self.output_dir_var.get()).expanduser()
+            queue = ([(candidate, path) for candidate, path, _record_id in retry_entries] if retry_unfinished
+                     else self._planner(retry=bool(retry_id))(candidates))
+        except (ValueError, OSError, RuntimeError):
+            self._show_notice("warning", "无法安排保存位置", "请检查保存目录或关闭自动归档后重试。")
+            return
         queue, skipped_existing_count = _filter_duplicate_queue(queue, self.history_records)
         claims = self._other_claims()
         occupied = 0
@@ -1785,6 +1865,7 @@ class _DownloadProject:
             records.append(replace(
                 record, updated_at=queued_at, queued_at=old.queued_at if old else queued_at,
                 batch_id=old.batch_id if old else batch_id, batch_index=old.batch_index if old else index,
+                queue_rank=old.queue_rank if old else 0,
                 progress=old.progress if old else 0.0, bytes_done=old.bytes_done if old else 0,
                 preferences=preferences, concurrency=concurrency, keep_cache=keep_cache,
             ))
@@ -1800,10 +1881,12 @@ class _DownloadProject:
     def _unfinished_queue_entries(self) -> list[tuple[VideoCandidate, Path, str]]:
         if self._queue_source != self.url_var.get().strip():
             return []
-        statuses = {record.record_id: record.status for record in self.history_records}
         video_states = HISTORY_RETRY_STATES - {"subtitle_pending"}
-        return [entry for entry in self._queue_entries if statuses.get(entry[2]) in video_states
-                and (entry[0].source_type == "baidupan" or not entry[1].exists())]
+        ranks = {row.record_id: row.queue_rank or float("inf") for row in self.history_records
+                 if row.status in video_states and not row.manual_hold}
+        eligible = (entry for entry in self._queue_entries if entry[2] in ranks
+                    and (entry[0].source_type == "baidupan" or not entry[1].exists()))
+        return sorted(eligible, key=lambda entry: ranks[entry[2]])
 
     def _sync_queue_retry(self) -> None:
         entries = self._unfinished_queue_entries()
@@ -1890,6 +1973,8 @@ class _DownloadProject:
                 nonlocal outcome
                 if event == "queue_finished":
                     return
+                if event in {"queue_item_retry", "queue_unresolved", "queue_item_failed"}:
+                    self.dispatcher.feedback(task, payload.get("code") or classify_error(payload.get("error", "")).code)
                 if event == "queue_unresolved":
                     outcome = ("subtitle_pending" if task.record.status == "subtitle_pending"
                                else "skipped" if payload["code"] == "skipped" else "failed")
@@ -1922,6 +2007,8 @@ class _DownloadProject:
                 recheck_destination(item.output)
             if item.output.exists():
                 return "skipped", {}
+        if item.candidate.source_type != "baidupan":
+            check_storage(item.output)
         result = self._run_download_attempt(factory, item.candidate, item.output)
         return checked_result(item.candidate, item.output, result)
 
@@ -2344,6 +2431,23 @@ class _DownloadProject:
             self._sync_selection()
         return "break"
 
+    def _media_filters(self):
+        menu = self.media_menu
+        menu.delete(0, tk.END)
+        for title, term in (("至少 1080p", "height:>=1080"), ("至少 4K", "height:>=2160"),
+                            ("至少 5 分钟", "duration:>=5m"), ("短于 1 分钟", "duration:<1m"),
+                            ("含字幕", "有字幕"), ("不含字幕", "无字幕")):
+            menu.add_command(label=title, command=partial(self._add_filter, term))
+        menu.add_separator()
+        menu.add_command(label="清空筛选", command=lambda: self.candidate_query_var.set(""))
+        menu.tk_popup(self.media_filter.winfo_rootx(), self.media_filter.winfo_rooty() + self.media_filter.winfo_height())
+
+    def _add_filter(self, term):
+        fields = self.candidate_query_var.get().split()
+        groups = ({"有字幕", "无字幕"}, {"height:>=1080", "height:>=2160"}, {"duration:>=5m", "duration:<1m"})
+        group = next((group for group in groups if term in group), {term})
+        self.candidate_query_var.set(" ".join([word for word in fields if word not in group] + [term]))
+
     def _sync_selection(self) -> None:
         """Reflect candidate type and batch shape in output controls and task details. @codex-comment"""
 
@@ -2356,6 +2460,7 @@ class _DownloadProject:
         self.deselect_button.configure(state=tk.NORMAL if candidates else tk.DISABLED)
         self.start_button.configure(state=tk.NORMAL if candidates and self.analyzed_url == self.url_var.get().strip() else tk.DISABLED)
         self.schedule_button.configure(state=self.start_button.cget("state"))
+        self.plan_button.configure(state=self.start_button.cget("state"))
         self.preview_button.configure(state=tk.NORMAL if len(candidates) == 1 else tk.DISABLED)
         if not candidates:
             self.start_button.configure(text="开始下载", state=tk.DISABLED)
@@ -2524,10 +2629,12 @@ class _DownloadProject:
                 target = self._projects[0] if self._projects else None
             if target not in self._projects:
                 return
-            if not (target.is_downloading or target.is_analyzing or target._closing):
+            # Append editors close automatically on submit. Leave the message in the encrypted inbox.
+            if (not target._closing and target._pending_browser is None and target._submit_to is None
+                    and target.state() not in {"withdrawn", "iconic"}):
                 candidate = self.browser_inbox.pop()
                 if candidate:
-                    target._accept_browser_media(candidate)
+                    target._offer_browser(candidate)
         except BrowserCompanionError as exc:
             self._log(f"浏览器伴侣收件箱已重置：{exc}", "warning")
             try:
@@ -2536,6 +2643,38 @@ class _DownloadProject:
                 pass
         finally:
             self._inbox_timer = self.after(BROWSER_INBOX_INTERVAL_MS, self._poll_browser_inbox)
+
+    def _browser_lifetime(self, candidate):
+        ttl = getattr(self._project_root.browser_inbox, "ttl_seconds", DEFAULT_TTL_SECONDS)
+        age = time.time() - float(candidate.received_at)
+        return ttl - age if 0 <= age < ttl else 0
+
+    def _offer_browser(self, candidate):
+        remaining = self._browser_lifetime(candidate)
+        if not remaining:
+            return
+        if (self.is_downloading or self.is_analyzing or self.url_var.get().strip() or self.access_code_var.get()
+                or self.referer_var.get() or self.candidates):
+            self._pending_browser = candidate
+            self._offer_timer = self.after(ceil(remaining * 1000), self._dismiss_browser)
+            self.incoming.grid(row=3, column=0, sticky="ew")
+        else:
+            self._accept_browser_media(candidate)
+
+    def _take_browser(self, accept):
+        candidate = self._pending_browser
+        if not candidate or self._closing:
+            return
+        if accept and self._browser_lifetime(candidate):
+            self._open_project()._accept_browser_media(candidate)
+        self._dismiss_browser()
+
+    def _dismiss_browser(self):
+        if self._offer_timer is not None:
+            self.after_cancel(self._offer_timer)
+            self._offer_timer = None
+        self._pending_browser = None
+        self.incoming.grid_remove()
 
     def _accept_browser_media(self, candidate: BrowserCandidate) -> None:
         """Use the captured URL for transport while retaining its page for history."""
@@ -2751,6 +2890,7 @@ class _DownloadProject:
             if payload["job"] is not task.job or task.cancel.is_set():
                 return
             task.ready, task.token = task.job, payload["defer_request"]
+            task.retry_until = 0
             if self.dispatcher.snapshot()[2] and self._controllable(task):
                 task.paused_by_all = True
                 task.ready.pause()
@@ -2773,6 +2913,10 @@ class _DownloadProject:
                 self._history_update(status="paused" if task.paused else "downloading", force=True, task=task)
                 return
         elif event in {"queue_item_retry", "subtitles_started"}:
+            if event == "queue_item_retry":
+                task.speed = 0
+                task.retry_until = time.monotonic() + payload.get("delay", 0)
+                task.retry_number = payload["attempt"]
             task.ready = task.token = None
             task.paused = False
             if not focused and event == "queue_item_retry":
@@ -2881,7 +3025,7 @@ class _DownloadProject:
                 if record.status == "subtitle_pending":
                     status = "subtitle_pending"
                 _record_change(self, replace(
-                    record, status=status, error_code=payload["code"],
+                    record, status=status, error_code=payload["code"], manual_hold=False,
                     error_message=payload["message"], updated_at=time.time(),
                 ))
                 self._log(f"{record.title}：{payload['message']}", "info" if status == "skipped" else "warning")
@@ -3241,7 +3385,7 @@ class _DownloadProject:
 
     def _apply_preferences(self, settings: DesktopPreferences) -> None:
         save_preferences(self.preferences_path, settings)
-        self.dispatcher.resize(settings.simultaneous)
+        self.dispatcher.resize(settings.simultaneous, settings.per_source)
         if self.theme.dark != settings.dark:
             self.theme.set_dark(settings.dark)
         for view in self._projects:
@@ -3390,7 +3534,8 @@ class _DownloadProject:
         if previous is not None and previous.status == "subtitle_pending":
             return previous
         if previous:
-            record = replace(previous, status="preparing", updated_at=time.time(), error_code="", error_message="")
+            record = replace(previous, status="preparing", updated_at=time.time(), error_code="", error_message="",
+                             manual_hold=False)
         else:
             record = self._make_history_record(candidate, output_path, key)
         _record_change(self, record)
@@ -3452,9 +3597,13 @@ class _DownloadProject:
                     completed_bytes = output_path.stat().st_size
             except OSError:
                 pass
+        owner = task or self.__dict__.get("_foreground")
+        held = (current.manual_hold if status is None or (status == "stopped" and not error)
+                else status == "paused" and not (owner and owner.paused_by_all))
         updated = replace(
             current,
             status=status or current.status,
+            manual_hold=held,
             progress=max(current.progress, percent),
             bytes_done=completed_bytes if completed_bytes is not None else max(current.bytes_done, received),
             output_path=str(output_path) if output_path is not None else current.output_path,
@@ -3508,6 +3657,13 @@ class _DownloadProject:
         self._history_rows = self.history_tree.rows
         counts = Counter(display.get(r.record_id, r.status) for r in self.history_records)
         total = len(self.history_records)
+        issues = Counter(filter(None, (attention(r) for r in rows))) if scope == "全部状态" and not query and not self._batch_view else {}
+        if issues:
+            summary = "  ·  ".join(f"{key} {n}" for key, n in issues.most_common(3))
+            self.attention_button.configure(text=f"需要处理 {sum(issues.values())} 项    {summary}")
+            self.attention_button.grid()
+        else:
+            self.attention_button.grid_remove()
         if self._batch_view:
             title = "本批任务" if scope == "全部状态" else f"本批 · {scope}"
             self.batch_button.configure(text="退出本批", image=self.theme.icon("x", "blue"))
@@ -3583,7 +3739,7 @@ class _DownloadProject:
         reserved = self._reserved_ids(others_only=True)
         unfinished = [r for r in self.history_records if r.status in HISTORY_RETRY_STATES and r.record_id not in reserved]
         count = sum(r.record_id in selected for r in unfinished)
-        visible = sum(r.record_id in self._history_rows for r in unfinished)
+        visible = sum(r.record_id in self._history_rows and not r.manual_hold for r in unfinished)
         multi = len(selected) > 1
         action = {"subtitle_pending": "补下载字幕", "failed": "重试下载"}.get(record.status if record else "", "继续下载")
         self.history_retry_button.configure(
@@ -3646,7 +3802,7 @@ class _DownloadProject:
             show_local_preview(self, Path(row.output_path))
 
     def _retry_visible_history(self) -> None:
-        self._start_history_queue([r for r in self.history_records if r.record_id in self._history_rows])
+        self._start_history_queue([r for r in self.history_records if r.record_id in self._history_rows and not r.manual_hold])
 
     def _open_history_media(self) -> None:
         record = self._selected_history()
@@ -3708,8 +3864,21 @@ class _DownloadProject:
         else:
             self._resume_history_record(record)
 
-    def _resume_history_record(self, record: DownloadRecord) -> None:
-        self.url_var.set(record.source_url)
+    def _refresh_source(self, record):
+        link = simpledialog.askstring("更新原链接", "粘贴同一页面或媒体的新链接。将核对媒体标识后继续。", parent=self)
+        if (not link or self.is_downloading or self.is_analyzing or self._closing or self._selected_history() != record
+                or record.record_id in self._reserved_ids() or not record.output_path):
+            return
+        if self._other_claims().conflicts(record.media_key, Path(record.output_path), record.source_type, record.record_id):
+            self._project_conflict()
+            return
+        if not same_source(record, link.strip()):
+            messagebox.showwarning("来源不一致", "无法确认原来源，未修改任务或续传缓存。", parent=self)
+            return
+        self._resume_history_record(record, link.strip())
+
+    def _resume_history_record(self, record: DownloadRecord, link: str = "") -> None:
+        self.url_var.set(link or record.source_url)
         output_dir, file_name = _history_output_settings(record)
         self.output_dir_var.set(str(output_dir))
         self.file_name_var.set(file_name)
@@ -3836,6 +4005,8 @@ class _DownloadProject:
             retry_count = sum(row.status in HISTORY_RETRY_STATES for row in rows)
             label = self.history_retry_button.cget("text") if single else f"继续所选未完成任务 ({retry_count})"
             add(label, self._retry_history)
+            if single and single.media_key and single.source_type in {"hls", "direct"} and single.status != "subtitle_pending":
+                add("更新原链接…", partial(self._refresh_source, single))
         if not self.history_open_button.instate(["disabled"]):
             add("打开文件夹", self._open_history_output)
         if single:
@@ -3876,7 +4047,7 @@ class _DownloadProject:
         """Remove confirmed visible records only, preserving all local media and resume data."""
         if not rows or not all(self._can_remove_history(r) for r in rows):
             return
-        prompt = f"从当前列表删除 {len(rows)} 条任务记录？\n\n保留视频、字幕和续传缓存。删除后无法从任务列表继续这些下载。"
+        prompt = f"从当前列表删除 {len(rows)} 条任务记录？\n\n保留视频、字幕和续传缓存。可在 15 秒内撤销最近一次删除。"
         if not messagebox.askyesno(title, prompt, default=messagebox.NO, parent=self):
             return
         # A Tk confirmation dialog runs a nested event loop. Recheck before committing.
@@ -3886,6 +4057,12 @@ class _DownloadProject:
             return
         try:
             remaining = self.history_store.delete_records(rows)
+            root = self._project_root
+            token = (self.history_store, time.monotonic() + 15, tuple(rows))
+            root._deleted_rows = token
+            root.after(15000, lambda: root._expire_undo(token))
+            for view in self._projects:
+                view.undo_button.grid()
         except OSError as exc:
             messagebox.showerror("未删除任务记录", str(exc), parent=self)
             try:
@@ -3897,6 +4074,28 @@ class _DownloadProject:
         for view in self._projects:
             view._forget_removed(retained)
         _publish_history(self)
+
+    def _expire_undo(self, token):
+        if self.__dict__.get("_deleted_rows") is token:
+            self._deleted_rows = None
+            for view in self._projects:
+                view.undo_button.grid_remove()
+
+    def _undo_history(self, _event=None):
+        root = self._project_root
+        token = root.__dict__.get("_deleted_rows")
+        if not token or token[0] is not self.history_store:
+            return "break"
+        if time.monotonic() < token[1]:
+            try:
+                restored = self.history_store.restore_records(token[2])
+            except OSError as exc:
+                messagebox.showerror("未能撤销删除", str(exc), parent=self)
+                return "break"
+            self.history_records[:] = TaskStore.project(restored, self._live_ids())
+            _publish_history(self)
+        root._expire_undo(token)
+        return "break"
 
     def _forget_removed(self, retained):
         self._recent_batch_ids = tuple(key for key in self._recent_batch_ids if key in retained)
@@ -3945,6 +4144,43 @@ class _DownloadProject:
         finally:
             self.log_text.configure(state=tk.DISABLED)
 
+    def _background(self):
+        if self._closing or self.__dict__.get("_tray"):
+            return
+        try:
+            self._tray = TrayIcon(_resource_path("assets/app_icon_v2.ico"), self._project_number)
+        except (OSError, AttributeError):
+            self.iconify()
+            return
+        self._set_advanced_visible(False)
+        self.withdraw()
+        self._poll_tray()
+
+    def _poll_tray(self):
+        self._tray_timer = None
+        tray = self.__dict__.get("_tray")
+        if not tray:
+            return
+        if tray.restore or self.state() != "withdrawn":
+            self._clear_tray()
+            self._raise_project()
+            return
+        pending, active, suspended = self.dispatcher.snapshot()
+        info = "调度暂停" if suspended else f"运行 {len(active)} · 等待 {len(pending)}"
+        if not tray.update(info):
+            self._clear_tray()
+            self._raise_project()
+            return
+        self._tray_timer = self.after(250, self._poll_tray)
+
+    def _clear_tray(self):
+        if self.__dict__.get("_tray_timer"):
+            self.after_cancel(self._tray_timer)
+            self._tray_timer = None
+        if self.__dict__.get("_tray"):
+            self._tray.close()
+            self._tray = None
+
     def _on_close(self) -> None:
         """Close just this project. Keep reservations until its worker acknowledges stop. @codex-comment"""
         if self._closing:
@@ -3982,6 +4218,8 @@ class _DownloadProject:
                 root.destroy()
 
     def _stop_project_timers(self):
+        self._clear_tray()
+        self._dismiss_browser()
         self.main_notebook.settle()
         self.inspector.close()
         self._set_progress_busy(False)
@@ -4194,10 +4432,14 @@ def _subtitle_choice_map(candidates: list[VideoCandidate]) -> dict[str, tuple[st
 
 def _history_display_status(record: DownloadRecord) -> str:
     # Keep the persisted stopped state compatible with older recovery clients.
+    if record.manual_hold and record.status in HISTORY_RETRY_STATES:
+        return "paused"
     return "deferred" if record.status == "stopped" and record.error_code == "deferred" else record.status
 
 
 def _history_record_label(record: DownloadRecord) -> str:
+    if record.manual_hold and record.status in HISTORY_RETRY_STATES:
+        return "手动暂停"
     return _history_status_label(_history_display_status(record))
 
 
@@ -4245,6 +4487,10 @@ def _history_filter_status(label: str) -> str | None:
 
 
 def _history_record_matches(record: DownloadRecord, query: str, filter_label: str) -> bool:
+    if filter_label == "需要处理" and not attention(record):
+        return False
+    if filter_label in ISSUES and attention(record) != filter_label:
+        return False
     if filter_label == "进行中" and record.status not in ACTIVE:
         return False
     if filter_label == "未完成" and record.status in {"completed", "skipped"}:

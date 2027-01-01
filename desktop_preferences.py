@@ -19,7 +19,8 @@ import webbrowser
 
 
 _ORDERS = {"source": "原始顺序", "title": "按标题排序", "shortest": "时长从短到长"}
-_ARCHIVES = {"none": "不分文件夹", "host": "按来源域名", "date": "按下载日期"}
+_ARCHIVES = {"none": "不分文件夹", "host": "按来源域名", "date": "按下载日期",
+             "host_date": "按日期与来源", "type": "按下载类型"}
 _MAX_RATE = 999_999_999
 _REPOSITORY = "vemodalen-x/universal-video-downloader"
 _RELEASES_PAGE = f"https://github.com/{_REPOSITORY}/releases"
@@ -36,6 +37,7 @@ class DesktopPreferences:
     reduce_motion: bool = False
     notify: bool = True
     simultaneous: int = 3
+    per_source: int = 0
 
 
 def _allowed_fields(values: dict) -> dict:
@@ -44,6 +46,9 @@ def _allowed_fields(values: dict) -> dict:
     simultaneous = values.get("simultaneous")
     if type(simultaneous) is int and 1 <= simultaneous <= 6:
         clean["simultaneous"] = simultaneous
+    per_source = values.get("per_source")
+    if type(per_source) is int and 0 <= per_source <= 6:
+        clean["per_source"] = per_source
     rate = values.get("bandwidth_kib")
     if type(rate) is int and 0 <= rate <= _MAX_RATE:
         clean["bandwidth_kib"] = rate
@@ -248,6 +253,10 @@ class _PreferencesSheet(tk.Toplevel):
         self.simultaneous = ttk.Combobox(panel, values=tuple(f"{n} 个文件" for n in range(1, 7)), state="readonly")
         self.simultaneous.current(settings.simultaneous - 1)
         self.simultaneous.grid(row=5, column=1, sticky="ew", pady=(10, 0))
+        ttk.Label(panel, text="单一来源上限", style="Body.TLabel").grid(row=6, sticky="w", pady=(10, 0))
+        self.per_source = ttk.Combobox(panel, values=("跟随全局", *(f"{n} 个文件" for n in range(1, 7))), state="readonly")
+        self.per_source.current(settings.per_source)
+        self.per_source.grid(row=6, column=1, sticky="ew", pady=(10, 0))
         if busy:
             for control in (self.rate, self.order, self.archive):
                 control.state(["disabled"])
@@ -264,6 +273,7 @@ class _PreferencesSheet(tk.Toplevel):
             archive=tuple(_ARCHIVES)[self.archive.current()], dark=self.dark.get(),
             reduce_motion=self.reduce_motion.get(), notify=self.notify.get(),
             simultaneous=self.simultaneous.current() + 1,
+            per_source=self.per_source.current(),
         )
         try:
             self._on_apply(settings)
