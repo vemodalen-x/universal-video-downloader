@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from download_queue import _candidate_media_key
-from m3u8_core import DownloadRecord, HlsError, VideoCandidate, sanitize_file_name
+from m3u8_core import DIRECT_VIDEO_EXTENSIONS, DownloadRecord, HlsError, VideoCandidate, sanitize_file_name
 from media_integrity import inspect_media
 
 
@@ -185,34 +185,52 @@ def _available_output_path(path: Path) -> Path:
 def _plan_output_paths(
     candidates: list[VideoCandidate],
     output_dir: Path,
-    requested_file_name: str,
+    requested_file_name: str | None,
     avoid_existing: bool = True,
 ) -> list[tuple[VideoCandidate, Path]]:
     """Reserve unique file paths while mapping provider-managed directory jobs to their root. @codex-comment"""
 
     reserved: set[Path] = set()
+    reserved_stems: set[Path] = set()
+    templated_stems: set[Path] = set()
     next_suffix: dict[Path, int] = {}
     result: list[tuple[VideoCandidate, Path]] = []
+
+    def taken(target, templated):
+        stem = target.with_suffix("")
+        return (target in reserved or stem in templated_stems or (templated and stem in reserved_stems)
+                or (avoid_existing and target.exists()))
+
     for candidate in candidates:
         if candidate.source_type == "baidupan":
             result.append((candidate, output_dir))
             continue
-        if len(candidates) == 1:
+        if len(candidates) == 1 and requested_file_name is not None:
             file_name = sanitize_file_name(requested_file_name, "video")
         else:
             file_name = sanitize_file_name(candidate.title.split(" / ", 1)[0], "video")
-        if not Path(file_name).suffix:
+        if requested_file_name is None:
+            # A remote title may contain a period without ending in a media extension.
+            if Path(file_name).suffix.lower() not in DIRECT_VIDEO_EXTENSIONS | {".ts"}:
+                suffix = _default_suffix_for_candidate(candidate)
+                file_name += suffix if suffix in DIRECT_VIDEO_EXTENSIONS | {".ts"} else ".mp4"
+        elif not Path(file_name).suffix:
             file_name += _default_suffix_for_candidate(candidate)
         path = output_dir / file_name
-        if (avoid_existing and path.exists()) or path in reserved:
+        # Distinct media extensions can still share a subtitle or remux target.
+        templated = candidate.source_type in ProjectClaims._templated
+        if taken(path, templated):
             for index in range(next_suffix.get(path, 1), len(reserved) + 1001):
                 alternative = path.with_name(f"{path.stem} ({index}){path.suffix}")
-                if (not avoid_existing or not alternative.exists()) and alternative not in reserved:
+                if not taken(alternative, templated):
                     next_suffix[path] = index + 1
                     path = alternative
                     break
             else:
                 raise ValueError("同名文件过多，请更换目录。")
         reserved.add(path)
+        reserved_stems.add(path.with_suffix(""))
+        if templated:
+            templated_stems.add(path.with_suffix(""))
         result.append((candidate, path))
     return result

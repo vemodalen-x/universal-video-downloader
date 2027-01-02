@@ -252,6 +252,7 @@ class DownloadRecord:
     keep_cache: bool = True
     queue_rank: int = 0
     manual_hold: bool = False
+    batch_name: str = ""
 
     @classmethod
     def from_dict(cls, payload: dict) -> "DownloadRecord":
@@ -290,6 +291,7 @@ class DownloadRecord:
             keep_cache=payload.get("keep_cache") is not False,
             queue_rank=max(0, int(payload.get("queue_rank") or 0)),
             manual_hold=payload.get("manual_hold") is True,
+            batch_name=clean_batch_name(payload.get("batch_name")),
         )
 
 
@@ -2161,6 +2163,12 @@ def redact_sensitive_text(value: str) -> str:
         text,
     )
     return text[:1000]
+
+
+def clean_batch_name(value: object) -> str:
+    if not isinstance(value, str) or re.search(r"[:/\\?=#@&]", value):
+        return ""
+    return " ".join(value.split())[:60]
 
 
 def default_history_path() -> Path:

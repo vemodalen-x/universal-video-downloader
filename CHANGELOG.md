@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.0 (local preview)
+
+- Import public links together, inspect candidates, retry failed sources individually and append selections to a running queue.
+- Search named and legacy batches, reopen their tasks and resume eligible items without releasing manual holds.
+- Recheck duplicate outputs and live reservations before dispatch. No database migration or automatic downloads on startup.
+
 ## v2.5.0 (local preview)
 
 - v2.5: group actionable failures, undo the last journal deletion and minimize individual Windows projects to the tray.

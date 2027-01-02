@@ -20,6 +20,7 @@ import tkinter as tk
 from tkinter import ttk
 from urllib.parse import parse_qs, urlparse
 
+from batch_workspace import BatchWorkspace
 from browser_companion import DEFAULT_TTL_SECONDS, BrowserCandidate, BrowserCompanionError, BrowserInbox
 import desktop_preferences
 from download_queue import (
@@ -485,6 +486,9 @@ class _DownloadProject:
             count.place(relx=1, x=-12, rely=0.5, anchor="e")
             count.bind("<Button-1>", lambda _, fn=command: fn())
             self.nav[key] = (btn, count, icon)
+        self.bulk_button = ttk.Button(navigation, text="批量下载", style="Rail.TButton",
+                                      image=self.theme.icon("list-checks"), command=self._open_batch)
+        self.bulk_button.pack(fill="x", pady=1)
         self.project_button = ttk.Button(rail, style="Rail.TButton", image=self.theme.icon("layers"),
                                          command=self._show_projects)
         self.project_button.grid(row=3, column=0, sticky="new", padx=11, pady=4)
@@ -508,6 +512,9 @@ class _DownloadProject:
                  compound="left", bg=RAIL, fg=MUTED).pack(anchor="w", padx=9)
         self._build_download_tab()
         self._build_history_tab()
+        self.batch_workspace = BatchWorkspace(self.main_notebook, self)
+        for entry in (self.url_entry, self.history_search):
+            entry.bind("<<Paste>>", self._route_batch_paste)
         for entry in (*self._input_controls, self.file_name_entry, self.candidate_search,
                       self.history_search, self.location_entry):
             if isinstance(entry, ttk.Entry):
@@ -528,6 +535,8 @@ class _DownloadProject:
             self.history_tree.focus_set()
         elif page == self.log_tab:
             self.log_text.focus_set()
+        elif page == self.batch_workspace:
+            self.batch_workspace.activate()
 
     def _update_navigation(self):
         view = self.main_notebook.select()
@@ -542,6 +551,9 @@ class _DownloadProject:
             badge.configure(bg=self.theme.color("#DFECFF" if active else RAIL),
                             fg=self.theme.color(BLUE if active else MUTED))
         logging = view == self.log_tab
+        importing = view == self.batch_workspace
+        self.bulk_button.configure(style="Selected.TButton" if importing else "Rail.TButton",
+                                   image=self.theme.icon("list-checks", "blue" if importing else "ink"))
         self.log_button.configure(style="Selected.TButton" if logging else "Rail.TButton",
                                   image=self.theme.icon("scroll-text", "blue" if logging else "ink"))
 
@@ -567,7 +579,26 @@ class _DownloadProject:
         self.history_search.selection_range(0, tk.END)
         return "break"
 
+    def _open_batch(self, text=""):
+        target = self._submit_to if self._submit_to in self._projects else self
+        if target is not self:
+            target._raise_project()
+        target.main_notebook.select(target.batch_workspace)
+        if text:
+            target.batch_workspace.add_text(text)
+
+    def _route_batch_paste(self, _event=None):
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if "\n" in text or "\r" in text:
+            self._open_batch(text)
+            return "break"
+
     def _paste_new(self):
+        if self._route_batch_paste():
+            return
         if self.is_downloading or self.is_analyzing:
             self._open_project()._paste_url()
         else:
@@ -1423,6 +1454,9 @@ class _DownloadProject:
         except tk.TclError:
             value = ""
         if value:
+            if "\n" in value or "\r" in value:
+                self._open_batch(value)
+                return
             self.url_var.set(value)
             self.url_entry.focus_set()
 
@@ -1614,9 +1648,10 @@ class _DownloadProject:
         if minutes and self.candidates is source and self.candidate_tree.selection() == selected:
             self._start_download(delay_seconds=minutes * 60)
 
-    def _planner(self, retry=False):
-        directory = Path(self.output_dir_var.get()).expanduser()
-        name = self.file_name_var.get()
+    def _planner(self, retry=False, *, directory=None):
+        name = self.file_name_var.get() if directory is None else None
+        if directory is None:
+            directory = Path(self.output_dir_var.get()).expanduser()
         prefs = DesktopPreferences() if retry else self.__dict__.get("settings", DesktopPreferences())
 
         def plan(candidates):
@@ -1711,15 +1746,7 @@ class _DownloadProject:
                   and not owner.queue_stop_event.is_set())
         if append:
             ids = tuple(entry[2] for entry in self._queue_entries)
-            journal = {row.record_id: row for row in self.history_records}
-            tasks = [_LiveTask(journal[key], owner.queue_total + i, appended=True,
-                               remember=self.remember_share_code_var.get()) for i, key in enumerate(ids, 1)]
-            owner._transfers.update((task.key, task) for task in tasks)
-            owner._running_history_ids.update(ids)
-            owner._recent_batch_ids = ids
-            owner.queue_total += len(tasks)
-            owner._group_count += 1
-            owner.stop_button.configure(text="停止…")
+            tasks = owner._append_tasks(ids, self.remember_share_code_var.get())
             self.access_code_var.set("")
             self.destroy()
             owner._show_tasks(reset=True)
@@ -1761,6 +1788,68 @@ class _DownloadProject:
         else:
             self._start_worker(self.download_thread, self._transfers.values())
 
+    def _append_tasks(self, ids, remember=False):
+        journal = {row.record_id: row for row in self.history_records}
+        tasks = [_LiveTask(journal[key], self.queue_total + i, appended=True, remember=remember)
+                 for i, key in enumerate(ids, 1)]
+        self._transfers.update((task.key, task) for task in tasks)
+        self._running_history_ids.update(ids)
+        self._recent_batch_ids = ids
+        self.queue_total += len(tasks)
+        self._group_count += 1
+        self.stop_button.configure(text="停止…")
+        return tasks
+
+    def _submit_batch(self, selected, directory, name, preferences):
+        """Admit a public-link group without adopting the single-link editor's state."""
+        if self._closing or self.is_analyzing or self.pending_history_retry or (
+            self.is_downloading and (self._scheduled_at or self._finishing_export or self.queue_stop_event.is_set())
+        ):
+            self._show_notice("warning", "当前项目暂时无法追加", "请等待当前操作结束，或在新项目中导入。")
+            return False
+        concurrency = self._validated_concurrency()
+        if not concurrency or not selected:
+            return False
+        keep_cache = self.keep_cache_var.get()
+        candidates, _ = _deduplicate_candidates(selected)
+        try:
+            queue = self._planner(directory=directory)(candidates)
+            queue, _ = _filter_duplicate_queue(queue, self.history_records)
+            occupied = self._reserved_ids()
+            claims = ProjectClaims([r for r in self.history_records if r.record_id in occupied])
+            queue = [(c, p) for c, p in queue if not claims.conflicts(_candidate_media_key(c), p, c.source_type)]
+            if not queue:
+                self._show_notice("info", "没有需要下载的项目", "已跳过重复、已存在或正在下载的项目。")
+                return False
+            directory.mkdir(parents=True, exist_ok=True)
+            self.history_store.protect_queue()
+            entries = self._write_batch(queue, preferences, concurrency, keep_cache, batch_name=name)
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._release_idle_queue()
+            self._show_error(classify_error(exc))
+            return False
+        ids = tuple(key for _, _, key in entries)
+        append = self.is_downloading
+        if append:
+            tasks = self._append_tasks(ids)
+            self._show_tasks(reset=True)
+            for peer in self._projects:
+                if peer is not self:
+                    peer._refresh_history()
+        else:
+            self._recovering = True
+            self._recent_batch_ids = ids
+            self._begin_queue(len(ids), ids=ids)
+            tasks = list(self._transfers.values())
+        worker = threading.Thread(target=partial(self._download_worker, tasks=tasks),
+                                  args=(queue, concurrency, keep_cache, preferences, ""), daemon=True)
+        if not append:
+            self.download_thread = worker
+        self._start_worker(worker, tasks)
+        skipped = len(selected) - len(ids)
+        self._show_notice("info", "批次已加入队列", f"新增 {len(ids)} 项" + (f" · 已跳过 {skipped} 项" if skipped else ""))
+        return True
+
     def _start_worker(self, worker, tasks):
         try:
             worker.start()
@@ -1801,10 +1890,11 @@ class _DownloadProject:
         self.progress_detail_var.set(f"共 {self.queue_total} 项")
         self._start_worker(self.download_thread, self._transfers.values())
 
-    def _begin_queue(self, total: int, *, recovery: list[DownloadRecord] | None = None) -> None:
+    def _begin_queue(self, total: int, *, recovery: list[DownloadRecord] | None = None, ids=()) -> None:
         # A recovery worker may be about to process rows still labelled as failed.
-        ids = (tuple(r.record_id for r in recovery) if recovery is not None
-               else tuple(entry[2] for entry in self._queue_entries))
+        if not ids:
+            ids = (tuple(r.record_id for r in recovery) if recovery is not None
+                   else tuple(entry[2] for entry in self._queue_entries))
         self._running_history_ids = set(ids)
         journal = {row.record_id: row for row in self.history_records}
         self._transfers = {key: _LiveTask(journal[key], i) for i, key in enumerate(ids, 1) if key in journal}
@@ -1852,6 +1942,14 @@ class _DownloadProject:
         """Record the complete batch and its ordering before the first network transfer."""
         reusable = {(_candidate_media_key(candidate), str(path)): record_id
                     for candidate, path, record_id in self._queue_entries}
+        self._queue_entries = self._write_batch(queue, preferences, concurrency, keep_cache,
+                                                retry_id=retry_id, reusable=reusable)
+        self._queue_source = self.url_var.get().strip()
+        self._queue_requires_code = bool(self.access_code_var.get().strip())
+        self._refresh_history()
+
+    def _write_batch(self, queue, preferences, concurrency, keep_cache, *, retry_id="", reusable=None, batch_name=""):
+        reusable = reusable or {}
         previous = {row.record_id: row for row in self.history_records}
         records = []
         entries = []
@@ -1865,6 +1963,7 @@ class _DownloadProject:
             records.append(replace(
                 record, updated_at=queued_at, queued_at=old.queued_at if old else queued_at,
                 batch_id=old.batch_id if old else batch_id, batch_index=old.batch_index if old else index,
+                batch_name=old.batch_name if old else batch_name,
                 queue_rank=old.queue_rank if old else 0,
                 progress=old.progress if old else 0.0, bytes_done=old.bytes_done if old else 0,
                 preferences=preferences, concurrency=concurrency, keep_cache=keep_cache,
@@ -1873,10 +1972,7 @@ class _DownloadProject:
         self.history_records[:] = TaskStore.project(
             self.history_store.upsert_many(records), self._live_ids() | {row.record_id for row in records},
         )
-        self._queue_entries = entries
-        self._queue_source = self.url_var.get().strip()
-        self._queue_requires_code = bool(self.access_code_var.get().strip())
-        self._refresh_history()
+        return entries
 
     def _unfinished_queue_entries(self) -> list[tuple[VideoCandidate, Path, str]]:
         if self._queue_source != self.url_var.get().strip():
@@ -2654,7 +2750,7 @@ class _DownloadProject:
         if not remaining:
             return
         if (self.is_downloading or self.is_analyzing or self.url_var.get().strip() or self.access_code_var.get()
-                or self.referer_var.get() or self.candidates):
+                or self.referer_var.get() or self.candidates or self.main_notebook.select() == self.batch_workspace):
             self._pending_browser = candidate
             self._offer_timer = self.after(ceil(remaining * 1000), self._dismiss_browser)
             self.incoming.grid(row=3, column=0, sticky="ew")
@@ -3133,7 +3229,7 @@ class _DownloadProject:
                 self.access_code_var.set("")
             self._recovering = False
             queued_ids = {entry[2] for entry in self._queue_entries}
-            queued_ids.update(t.key for t in self._transfers.values() if t.appended)
+            queued_ids.update(self._running_history_ids)
             self._set_downloading_state(False)
             self.current_job = None
             if self._recent_batch_ids and not self._batch_view:
@@ -3631,6 +3727,8 @@ class _DownloadProject:
 
     def _refresh_history(self) -> None:
         """Project one shared set of records into the sidebar counts and the current viewport. @codex-comment"""
+        if self.main_notebook.select() == self.batch_workspace:
+            self.batch_workspace.refresh()
         query = self.history_query.get().strip()
         if query == "搜索任务或来源":
             query = ""
@@ -4218,6 +4316,7 @@ class _DownloadProject:
                 root.destroy()
 
     def _stop_project_timers(self):
+        self.batch_workspace.close()
         self._clear_tray()
         self._dismiss_browser()
         self.main_notebook.settle()
