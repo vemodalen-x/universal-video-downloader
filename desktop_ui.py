@@ -315,8 +315,8 @@ class Theme:
         button("Icon.TButton", (16, 4, 5, 16), pad=(5, 5))
         button("Compact.TButton", (4, 5, 6, 7), pad=(9, 5), size=13)
         button("CompactDanger.TButton", (12, 13, 13, 7), "#C5333E", (10, 5), size=13)
-        button("Rail.TButton", (15, 14, 5, 15), "#393E48", (11, 8), "w")
-        button("Selected.TButton", (10, 10, 10, 10), BLUE, (11, 8), "w")
+        button("Rail.TButton", (15, 14, 5, 15), "#393E48", (11, 6), "w")
+        button("Selected.TButton", (10, 10, 10, 10), BLUE, (11, 6), "w")
         s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         s.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
             ("Vertical.Scrollbar.thumb", {"expand": True, "sticky": "nswe"})

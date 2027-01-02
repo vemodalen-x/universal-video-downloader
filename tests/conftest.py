@@ -43,6 +43,12 @@ def desktop_ui(_desktop_window, tmp_path):
         raise AssertionError("Native context menus must be intercepted by the test")
 
     app = _desktop_window
+    app.batch_workspace.reset()
+    app.batch_workspace.query.set("")
+    app.batch_workspace.directory.set("")
+    app.batch_workspace.subtitles.set(False)
+    if app.batch_workspace.library:
+        app.batch_workspace.toggle()
     app._clear_tray()
     app._dismiss_browser()
     app._deleted_rows = None

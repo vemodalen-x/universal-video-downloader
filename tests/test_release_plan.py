@@ -15,7 +15,7 @@ from tools.release_plan import matrix, release_tag, write_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v2.0.0"
-DEVELOPMENT_TAG = "v2.5.0"
+DEVELOPMENT_TAG = "v3.0.0"
 PACKAGES = (
     f"UniversalVideoDownloader-{TAG}-windows-x64-setup.exe",
     f"UniversalVideoDownloader-{TAG}-windows-x64.zip",
